@@ -49,6 +49,12 @@ tag in the parent chain's coinbase.
 Why the pool's Marscoin work comes and goes is not known. Only the pool can
 say.
 
+- **Mining pays almost nothing.** The chain is past its ninth halving: the
+  subsidy is 0.09765625 MARS per block, about 69 MARS a day for all miners
+  together (roughly 4 US dollars a day at November 2026 prices), and it halves
+  again at block 3,956,990. Fees are negligible. Merged miners carry Marscoin
+  because it costs them nothing extra, not because it pays.
+
 The practical effects: confirmation times are unpredictable (an hour for two
 confirmations on 2026-11-10), and anything timed in blocks is unreliable.
 Atomic swaps assumed Marscoin blocks run at most 15% fast; 234 blocks have
@@ -214,6 +220,13 @@ change in the pool's behaviour.
   changes either way.
 - **Pools.** Scrypt pools see a slower lane (fewer Marscoin blocks per day).
   They also need the lane marker in the version field.
+- **Nobody is paid to mine the second lane.** Standalone RandomX miners have
+  real costs, and at today's subsidy the whole lane would share a few dollars
+  a day. Without a new source of reward (a treasury that pays miners, a change
+  to issuance, or fees that do not exist yet) the RandomX lane would be mined
+  by volunteers only, and would be cheap to dominate. This applies equally to
+  the standalone RandomX option in MQ-43, and it has to be settled before
+  either is taken further.
 - **One more hard fork to coordinate**, though it would take the place of the
   RandomX fork in the current plan, not add to it.
 
@@ -243,7 +256,9 @@ steadily; and what an attack would cost in practice. These are economic.
    halve the next block's difficulty. Should it be tightened at activation?
 5. **End state.** Both lanes indefinitely, or a date or condition at which
    merged mining ends?
-6. **Order of forks.** The plan puts the post-quantum soft fork first. Does a
+6. **Who pays the miners.** See section 5. Is the Republic willing to fund
+   mining from a treasury or to change issuance?
+7. **Order of forks.** The plan puts the post-quantum soft fork first. Does a
    two-lane hard fork change that order?
 
 ## 8. Decision asked of the owner
