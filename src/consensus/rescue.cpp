@@ -65,7 +65,7 @@ const HashWriter HASHER_RESCUE_SDP{TaggedHash("Marscoin/Rescue/sdp")};
 uint256 ComputeRevealDigest(const CTransaction& tx, size_t mrr_vout_index)
 {
     HashWriter hw{HASHER_RESCUE_LEAF};
-    hw << int32_t{tx.version};
+    hw << static_cast<int32_t>(tx.version);
     hw << uint32_t{tx.nLockTime};
     WriteCompactSize(hw, tx.vin.size());
     for (const CTxIn& in : tx.vin) {
@@ -270,7 +270,7 @@ CScript BuildRevealScript(Span<const unsigned char> payload)
     CScript script;
     script.push_back(OP_RETURN);
     for (size_t off = 0; off < payload.size(); off += MAX_SCRIPT_ELEMENT_SIZE) {
-        const size_t n = std::min(MAX_SCRIPT_ELEMENT_SIZE, payload.size() - off);
+        const size_t n = std::min<size_t>(MAX_SCRIPT_ELEMENT_SIZE, payload.size() - off);
         AppendCanonicalPush(script, payload.subspan(off, n));
     }
     return script;
@@ -322,7 +322,7 @@ bool DecodeRevealPayload(Span<const unsigned char> payload, std::vector<RescueCl
     }
 
     try {
-        SpanReader sr{MakeByteSpan(payload.subspan(REVEAL_MAGIC.size()))};
+        SpanReader sr{payload.subspan(REVEAL_MAGIC.size())};
         const uint64_t num_claims = ReadCompactSize(sr);
         if (num_claims == 0 || num_claims > MAX_CLAIMS_PER_TX) {
             error = "invalid MRR claim count";
