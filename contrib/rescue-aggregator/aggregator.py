@@ -157,7 +157,8 @@ def build_raw_batch_tx(rpc: RPCClient, pairs: list[tuple[str, str]], burn_sats: 
     signed = rpc.call("signrawtransactionwithwallet", buf.hex())
     if not signed.get("complete"):
         raise RuntimeError(f"signing batch failed: {signed}")
-    return rpc.call("sendrawtransaction", signed["hex"])
+    # Pass explicit maxburnamount covering the canonical MRC v1 commitment burns.
+    return rpc.call("sendrawtransaction", signed["hex"], 0.10, f"{total_burn / COIN:.8f}")
 
 
 class AggregatorState:

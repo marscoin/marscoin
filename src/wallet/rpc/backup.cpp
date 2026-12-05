@@ -1511,8 +1511,9 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         }
 
         // A wpq() descriptor derives nothing without its PQ HD node, which has no public form.
-        const bool is_pq{parsed_desc->GetOutputType() == OutputType::BECH32_PQ};
-        if (is_pq && keys.pq_nodes.empty()) {
+        // Do not reject addr(mars1z...) watch-only descriptors, which also have BECH32_PQ output type.
+        const bool is_wpq{parsed_desc->ToString().rfind("wpq(", 0) == 0};
+        if (is_wpq && keys.pq_nodes.empty()) {
             throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import a wpq() descriptor without its mpqprv node. Track P2WPQH addresses with addr() descriptors instead");
         }
 
@@ -1535,7 +1536,7 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             }
         }
 
-        if (is_pq) have_all_privkeys = true;
+        if (is_wpq) have_all_privkeys = true;
 
         // If private keys are enabled, check some things.
         if (!wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {

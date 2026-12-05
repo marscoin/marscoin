@@ -255,7 +255,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         ]
         agg_signed = w.signrawtransactionwithwallet(agg.serialize().hex())
         assert agg_signed["complete"]
-        node.sendrawtransaction(agg_signed["hex"])
+        node.sendrawtransaction(agg_signed["hex"], 0.10, 0.05)
         commit_blk = self.generatetoaddress(node, 1, pq_miner_addr)[0]  # height 107
         commit_height = node.getblockcount()
         assert_equal(commit_height, 107)
@@ -280,7 +280,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
             CTxOut(int(round(float(utxo2["amount"]) * COIN)) - COMMIT_BURN - 50_000, pq_dest_spk),
         ]
         ub_signed = w.signrawtransactionwithwallet(ub_tx.serialize().hex())
-        node.sendrawtransaction(ub_signed["hex"])
+        node.sendrawtransaction(ub_signed["hex"], 0.10, 0.02)
         self.generatetoaddress(node, 1, pq_miner_addr)  # height 108
         assert_equal(node.getrescuecommitment(ub_aid.hex())["found"], False)
 
@@ -310,7 +310,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
             CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_attacker)),
             CTxOut(int(round(float(utxo3["amount"]) * COIN)) - COMMIT_BURN - 50_000, pq_dest_spk),
         ]
-        node.sendrawtransaction(w.signrawtransactionwithwallet(fr_tx.serialize().hex())["hex"])
+        node.sendrawtransaction(w.signrawtransactionwithwallet(fr_tx.serialize().hex())["hex"], 0.10, 0.02)
         self.generatetoaddress(node, 1, pq_miner_addr)  # height 109
         info = node.getrescuecommitment(aid_02.hex())
         assert_equal(len(info["commitments"]), 2)
