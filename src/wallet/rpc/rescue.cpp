@@ -285,7 +285,11 @@ RPCHelpMan buildrescueplan()
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "Optional plan configuration", {
                 {"secret_type", RPCArg::Type::STR, RPCArg::Default{"key"}, "Rescue secret mode: \"key\" (0x01 hashed outputs), \"node\" (0x02 64B BIP32 hardened node), or \"seed\" (0x03 16..64B BIP32 seed)"},
                 {"secret_hex", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Required for secret_type=\"node\" (64B key||chaincode) or \"seed\" (16..64B BIP32 seed)"},
-                {"input_paths", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "For \"node\"/\"seed\": map of \"txid:vout\" -> array of uint32 BIP32 path indices (hardened = index | 0x80000000)"},
+                {"input_paths", RPCArg::Type::OBJ_USER_KEYS, RPCArg::Optional::OMITTED, "For \"node\"/\"seed\": map of \"txid:vout\" -> array of uint32 BIP32 path indices (hardened = index | 0x80000000)", {
+                    {"txid:vout", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "BIP32 derivation path steps", {
+                        {"step", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "uint32 child index (add 0x80000000 for hardened)"},
+                    }},
+                }},
                 {"fee_rates", RPCArg::Type::ARR, RPCArg::DefaultHint{"[1, 2, 5]"}, "Fee-rate tiers in sat/vB committed into the same sorted Merkle root R", {
                     {"rate", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Fee rate in sat/vB"},
                 }},
