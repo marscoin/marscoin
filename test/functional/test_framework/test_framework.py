@@ -885,7 +885,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
 
             os.rmdir(cache_path('wallets'))  # Remove empty wallets dir
             for entry in os.listdir(cache_path()):
-                if entry not in ['chainstate', 'blocks', 'indexes']:  # Only indexes, chainstate and blocks folders
+                if entry not in ['chainstate', 'blocks', 'indexes', 'rescue']:  # Keep chainstate, blocks, indexes, and rescue folders
                     os.remove(cache_path(entry))
 
         for i in range(self.num_nodes):
