@@ -93,6 +93,7 @@ tracked in #32, #34, #36, #37 and #43.
 | [MQ-55](#mq-55--block-announcements-break-the-headers-redownload) | Block announcements break the headers redownload | B · Network ops | Complete on the feature branch (#91); 28.x in #92, ships in 28.1.4 | MQ-54 |
 | [MQ-56](#mq-56--mining-starves-randomx-validation) | Mining starves RandomX validation | C · Consensus | In review: PR #97 | — |
 | [MQ-57](#mq-57--competing-miners-split-marsqnet-v2) | Competing miners split marsqnet v2 | B · Testnet ops | Mitigated: one primary miner and a stall-only backup | MQ-56 |
+| [MQ-58](#mq-58--guardians-for-civic-identity-moves) | Guardians for civic identity moves | J · Republic identity | Queued: after the next mainnet release | — |
 
 ---
 
@@ -1714,3 +1715,102 @@ minutes without a block. Next: once blocks settle near 123 s and #97 is
 deployed, test two independent miners again. Outside miners are part of MQ-30's
 acceptance, so the network has to converge with several of them.
 
+## Track J · Republic identity
+
+### MQ-58 · Guardians for civic identity moves
+
+**Status:** Queued. Scheduled after the next mainnet release. Requested by the
+owner on 2026-11-30.
+
+**Problem.** A civic identity moves to a new address through the move protocol
+in MarsWallet `docs/CIVIC_MOVE_SPEC.md`:
+- the new address sends an `MV_` request signed by the old and the new key;
+- citizens approve (`MA_`) or object (`MX_`);
+- the request applies after a 720-block window, if the endorsement threshold of
+  approvals is met (today 2 citizens) and approvals outnumber objections.
+
+Anyone holding a stolen civic key can open such a request, and any two
+citizens can approve it, including friends of the thief. A citizen should be
+able to say in advance whose approval counts for their own move.
+
+**Design.**
+
+1. **Designation.** A `GD_<cid>` record, sent from the citizen's current civic
+   address, names their guardians.
+   - The IPFS JSON is `{"v": 1, "guardians": [civic addresses], "threshold": k, "t": <unix time>}`.
+   - There are 3 to 5 guardians. The default threshold is a majority (2 of 3,
+     3 of 4, 3 of 5), and it may not be below 2.
+   - Each guardian must be a citizen whose current civic address is listed.
+     The tracker stores guardians by user id, so a guardian who later moves
+     their own identity stays a guardian.
+   - The list may not include the designating account or duplicates.
+   - An empty list removes the guardians.
+2. **Delay.** A new list, a changed list or a removal takes effect 30 sols
+   (21,600 blocks) after its record is mined.
+   - During that time, a majority of the guardians active now can block the
+     change with `GX_<txid>` records.
+   - The subject is told: a Home to-do item, and an email where the account has
+     a real mailbox.
+   - If two different designations for the same account are pending at once,
+     neither takes effect, and both are shown as contested.
+   - This delay is what stops someone holding the key from swapping in their
+     own friends just before a fake move.
+3. **Moves with guardians.** An `MV_` request for a subject with an active
+   guardian set applies only when:
+   - at least k guardians approve, from their current civic addresses;
+   - guardian approvals outnumber guardian objections;
+   - the 720-block window has passed.
+
+   Other citizens' votes are recorded and shown but don't count. The guardian
+   set is the one active when the `MV_` was opened. A move that applies cancels
+   any pending designation, so the new key starts by confirming or replacing the
+   list.
+4. **Fallback.** If fewer than k guardians can still act when the window ends
+   (they are no longer citizens, their address is retired, or their account is
+   inactive), the request falls back to today's rule with a 7-sol window
+   (5,040 blocks).
+5. **Without guardians** nothing changes: today's rule applies.
+6. **Privacy.** In version 1 the list is public, like endorsements.
+   - Option for version 2: publish a salted hash of the list, and reveal it
+     only with a move request. This hides the social graph, but citizens can no
+     longer check guardians in advance.
+
+**Deliverables.**
+- **Spec:** a new section in `docs/CIVIC_MOVE_SPEC.md`, with the record formats,
+  the rules above, and examples.
+- **Tracker** (`scripts/track_blockchain.py`):
+  - `GD_`/`GX_` handling with the existing bounded IPFS fetch and queue;
+  - a migration for `civic_guardian_sets` (user, guardian user ids,
+    threshold, txid, height, effective height, status) and
+    `civic_guardian_objections`;
+  - the guardian rule in `apply_move_request`.
+- **Republic API:**
+  - the guardians of an account, with pending changes and their dates;
+  - Home to-do items, ranked first: "X asks you to approve their move" for
+    guardians, and "Your guardian list changes on sol N" for the subject.
+- **MarsWallet:**
+  - a guardian picker (citizens only, with photo and name), which publishes
+    `GD_` from the civic wallet;
+  - the guardian view on the civic ID;
+  - block and approve actions on the to-do.
+- **Website:** a read-only guardian list on the citizen page.
+
+**Acceptance.**
+- Tracker tests on the SQLite harness:
+  - valid and invalid designations (too few or too many, self, duplicates,
+    non-citizens, retired addresses);
+  - the 30-sol delay, blocking by guardians, and rival designations;
+  - a move that applies with k guardian approvals, and one that doesn't with
+    non-guardian approvals only;
+  - guardian objections, the fallback, a guardian who moved their own
+    identity, and replayed records.
+- App tests for the picker and the publishing. The API returns guardians and
+  to-do items as specified.
+- One run end to end on mainnet with test accounts, before the feature is
+  announced.
+
+**Open decisions for the owner:**
+- the delay (30 sols proposed);
+- the largest number of guardians (5);
+- public or hashed lists;
+- whether guardians become required for citizens later.
