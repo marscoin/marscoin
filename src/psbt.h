@@ -52,6 +52,12 @@ static constexpr uint8_t PSBT_IN_TAP_INTERNAL_KEY = 0x17;
 static constexpr uint8_t PSBT_IN_TAP_MERKLE_ROOT = 0x18;
 static constexpr uint8_t PSBT_IN_PROPRIETARY = 0xFC;
 
+//! Marscoin post-quantum PSBT_IN_PROPRIETARY identifier & subtypes (WO-018 / MQ-11, D-11).
+inline constexpr const char* PSBT_MARSPQ_IDENTIFIER = "MARSPQ";
+static constexpr uint64_t PSBT_MARSPQ_IN_PUBKEY = 0x01;        //!< key=[id][pk], val=optional HD origin
+static constexpr uint64_t PSBT_MARSPQ_IN_PARTIAL_SIG = 0x02;   //!< key=[id][pk], val=[id][sig][optional sighash]
+static constexpr uint64_t PSBT_MARSPQ_IN_MULTISIG_DESC = 0x03; //!< key=[], val=[k][n][id_1][pk_1]...[id_n][pk_n]
+
 // Output types
 static constexpr uint8_t PSBT_OUT_REDEEMSCRIPT = 0x00;
 static constexpr uint8_t PSBT_OUT_WITNESSSCRIPT = 0x01;

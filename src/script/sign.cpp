@@ -7,6 +7,7 @@
 
 #include <consensus/amount.h>
 #include <crypto/pq_sphincs.h>
+#include <crypto/sha256.h>
 #include <key.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -15,6 +16,7 @@
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
+#include <support/cleanse.h>
 #include <uint256.h>
 #include <util/translation.h>
 #include <util/vector.h>
@@ -517,20 +519,45 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
         return SignTaproot(provider, creator, WitnessV1Taproot(XOnlyPubKey{vSolutions[0]}), sigdata, ret);
 
     case TxoutType::WITNESS_V2_PQ: {
-        // Post-quantum SPHINCS+ signing: produce witness stack
-        // <sig_payload> <param_set_id> <pubkey>
+        // Post-quantum SLH-DSA witness stack: <sig_payload> <param_set_id> <pubkey>
         uint256 program(vSolutions[0]);
-        std::vector<unsigned char> sig_payload;
-        if (!creator.CreatePQSig(provider, sig_payload, program, SigVersion::WITNESS_V2_PQ)) {
-            return false;
+
+        // 1. Check for an existing MARSPQ PSBT partial signature (subtype 0x02) matching `program`
+        //    so finalizepsbt works offline with DUMMY_SIGNING_PROVIDER (WO-018).
+        for (const auto& [id_pk, sig_payload] : sigdata.pq_partial_sigs) {
+            if (id_pk.size() < 2 || !pq::sphincs::IsSupportedParameterSet(id_pk[0])) continue;
+            uint256 candidate;
+            CSHA256().Write(id_pk.data(), id_pk.size()).Finalize(candidate.begin());
+            if (candidate == program) {
+                ret.push_back(sig_payload);
+                ret.push_back({id_pk[0]});
+                ret.emplace_back(id_pk.begin() + 1, id_pk.end());
+                return true;
+            }
         }
-        // Retrieve pubkey and param_set_id from provider for witness stack
-        uint8_t param_set_id;
+
+        // 2. Populate public key metadata (MARSPQ subtype 0x01) even when watch-only / sign=false.
+        uint8_t param_set_id{0};
         std::vector<unsigned char> pubkey;
         std::vector<unsigned char> privkey;
         if (!provider.GetPQKey(program, param_set_id, pubkey, privkey)) {
             return false;
         }
+        memory_cleanse(privkey.data(), privkey.size());
+        privkey.clear();
+
+        std::vector<unsigned char> id_pk;
+        id_pk.reserve(1 + pubkey.size());
+        id_pk.push_back(param_set_id);
+        id_pk.insert(id_pk.end(), pubkey.begin(), pubkey.end());
+        sigdata.pq_pubkeys.emplace(id_pk, std::vector<unsigned char>{});
+
+        // 3. Sign if provider holds the secret key and txdata has all spent outputs.
+        std::vector<unsigned char> sig_payload;
+        if (!creator.CreatePQSig(provider, sig_payload, program, SigVersion::WITNESS_V2_PQ)) {
+            return false;
+        }
+        sigdata.pq_partial_sigs[id_pk] = sig_payload;
         ret.push_back(std::move(sig_payload));
         ret.push_back({param_set_id});
         ret.push_back(std::move(pubkey));
@@ -759,6 +786,11 @@ void SignatureData::MergeSignatureData(SignatureData sigdata)
         witness_script = sigdata.witness_script;
     }
     signatures.insert(std::make_move_iterator(sigdata.signatures.begin()), std::make_move_iterator(sigdata.signatures.end()));
+    pq_pubkeys.insert(sigdata.pq_pubkeys.begin(), sigdata.pq_pubkeys.end());
+    pq_partial_sigs.insert(sigdata.pq_partial_sigs.begin(), sigdata.pq_partial_sigs.end());
+    if (pq_multisig_desc.empty() && !sigdata.pq_multisig_desc.empty()) {
+        pq_multisig_desc = std::move(sigdata.pq_multisig_desc);
+    }
 }
 
 bool SignSignature(const SigningProvider &provider, const CScript& fromPubKey, CMutableTransaction& txTo, unsigned int nIn, const CAmount& amount, int nHashType, SignatureData& sig_data)

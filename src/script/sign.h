@@ -91,6 +91,11 @@ struct SignatureData {
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> hash256_preimages; ///< Mapping from a HASH256 hash to its preimage provided to solve a Script
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> ripemd160_preimages; ///< Mapping from a RIPEMD160 hash to its preimage provided to solve a Script
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> hash160_preimages; ///< Mapping from a HASH160 hash to its preimage provided to solve a Script
+    //! MARSPQ PSBT proprietary fields (WO-018 / MQ-11, D-11):
+    //! Key = [param_set_id (1B)][pubkey].
+    std::map<std::vector<unsigned char>, std::vector<unsigned char>> pq_pubkeys;      ///< subtype 0x01: (id||pk) -> optional HD origin
+    std::map<std::vector<unsigned char>, std::vector<unsigned char>> pq_partial_sigs; ///< subtype 0x02: (id||pk) -> sig_payload (sig [+ sighash byte])
+    std::vector<unsigned char> pq_multisig_desc;                                      ///< subtype 0x03: [k][n][id_1][pk_1]...[id_n][pk_n]
 
     SignatureData() = default;
     explicit SignatureData(const CScript& script) : scriptSig(script) {}
