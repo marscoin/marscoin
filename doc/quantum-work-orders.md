@@ -1361,6 +1361,11 @@ Options for mainnet:
    schedule to borrow Monero miners' security. The key is then bound to
    Monero's chain, which Marscoin nodes can't fully verify, and Monero pools
    must opt in.
+4. **Two lanes: merged-mined scrypt and standalone RandomX together**
+   (proposed 2026-11-10, discussion draft): each with its own difficulty, the
+   RandomX share rising in steps. Keeps the borrowed security while dedicated
+   miners steady the block rhythm, at the cost of a new chain-weight rule and
+   more consensus code. See `doc/randomx-dual-pow-option-v1.md`.
 
 Marsqnet v2 measures the technical side (mining, validation cost, key changes,
 convergence). The hashrate question is economic and can't be tested there.
