@@ -1193,6 +1193,31 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         return util::Error{err.empty() ?_("Insufficient funds") : err};
     }
     const SelectionResult& result = *select_coins_res;
+
+    // WO-016 (MQ-24a): Keep migrated funds post-quantum — if any selected input
+    // is P2WPQH and the caller did not explicitly pin a change type or address,
+    // rerun selection once with BECH32_PQ change so change output size, spend
+    // cost, and min_viable_change are priced accurately.
+    const bool has_explicit_change{
+        coin_control.m_change_type.has_value() ||
+        wallet.m_default_change_type.has_value() ||
+        !std::get_if<CNoDestination>(&coin_control.destChange)};
+    if (!has_explicit_change &&
+        change_type != OutputType::BECH32_PQ &&
+        wallet.IsPQActive() &&
+        wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr) {
+        const auto input_set = result.GetInputSet();
+        const bool spends_pq_input = std::any_of(input_set.cbegin(), input_set.cend(),
+            [](const std::shared_ptr<COutput>& coin) {
+                return MaxP2WPQHInputWeight(coin->txout.scriptPubKey).has_value();
+            });
+        if (spends_pq_input) {
+            CCoinControl pq_coin_control{coin_control};
+            pq_coin_control.m_change_type = OutputType::BECH32_PQ;
+            return CreateTransactionInternal(wallet, vecSend, change_pos, pq_coin_control, sign);
+        }
+    }
+
     TRACE5(coin_selection, selected_coins,
            wallet.GetName().c_str(),
            GetAlgorithmName(result.GetAlgo()).c_str(),

@@ -2358,8 +2358,24 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
         return *change_type;
     }
 
-    // if m_default_address_type is legacy, use legacy address as change.
+    const bool has_pq_spkman{GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr && IsPQActive()};
+    const bool has_legacy_spkman{GetScriptPubKeyMan(OutputType::LEGACY, /*internal=*/true) != nullptr};
+
+    // Check whether any recipient is post-quantum before applying the legacy default,
+    // and fall back to PQ change on a PQ-only wallet (WO-016 / MQ-24a).
+    const bool any_pq = std::any_of(vecSend.cbegin(), vecSend.cend(), [](const CRecipient& r) {
+        return std::holds_alternative<WitnessV2PQ>(r.dest);
+    });
+    if (has_pq_spkman && any_pq) {
+        return OutputType::BECH32_PQ;
+    }
+
+    // if m_default_address_type is legacy, use legacy address as change (unless
+    // the wallet only has PQ keys).
     if (m_default_address_type == OutputType::LEGACY) {
+        if (!has_legacy_spkman && has_pq_spkman) {
+            return OutputType::BECH32_PQ;
+        }
         return OutputType::LEGACY;
     }
 
@@ -2367,12 +2383,9 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
     bool any_wpkh{false};
     bool any_sh{false};
     bool any_pkh{false};
-    bool any_pq{false};
 
     for (const auto& recipient : vecSend) {
-        if (std::get_if<WitnessV2PQ>(&recipient.dest)) {
-            any_pq = true;
-        } else if (std::get_if<WitnessV1Taproot>(&recipient.dest)) {
+        if (std::get_if<WitnessV1Taproot>(&recipient.dest)) {
             any_tr = true;
         } else if (std::get_if<WitnessV0KeyHash>(&recipient.dest)) {
             any_wpkh = true;
@@ -2383,12 +2396,6 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
         }
     }
 
-    // Post-quantum change only where consensus enforces witness v2: elsewhere
-    // anyone could spend it.
-    const bool has_pq_spkman{GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr && IsPQActive()};
-    if (has_pq_spkman && any_pq) {
-        return OutputType::BECH32_PQ;
-    }
     const bool has_bech32m_spkman(GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/true));
     if (has_bech32m_spkman && any_tr) {
         // Currently tr is the only type supported by the BECH32M spkman
@@ -2405,7 +2412,6 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
         // As of 2021 about 80% of all SH are wrapping WPKH, so use that
         return OutputType::P2SH_SEGWIT;
     }
-    const bool has_legacy_spkman(GetScriptPubKeyMan(OutputType::LEGACY, /*internal=*/true));
     if (has_legacy_spkman && any_pkh) {
         // Currently pkh is the only type supported by the LEGACY spkman
         return OutputType::LEGACY;

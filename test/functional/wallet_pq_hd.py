@@ -77,6 +77,7 @@ class WalletPQHDTest(BitcoinTestFramework):
 
         self.test_new_wallet()
         self.test_restore_and_spend()
+        self.test_pq_input_keeps_pq_change()
         self.test_encryption()
         self.test_missing_descriptors()
 
@@ -179,6 +180,33 @@ class WalletPQHDTest(BitcoinTestFramework):
         result = public.importdescriptors([{"desc": self.wpq_descriptors(source)[0]["desc"], "timestamp": "now"}])[0]
         assert_equal(result["success"], False)
         assert "without its mpqprv node" in result["error"]["message"]
+
+    def test_pq_input_keeps_pq_change(self):
+        self.log.info("Mixed wallet spending PQ input to legacy address routes change to PQ (WO-016)")
+        node = self.nodes[0]
+        node.createwallet("mixed_pq")
+        mixed = node.get_wallet_rpc("mixed_pq")
+        pq_addr = mixed.getnewpqaddress()["address"]
+        self.funder.sendtoaddress(pq_addr, Decimal("10"))
+        self.generate(node, 1)
+
+        legacy_dest = self.funder.getnewaddress("", "legacy")
+        txid = mixed.sendtoaddress(legacy_dest, Decimal("4"))
+        tx = mixed.gettransaction(txid=txid, verbose=True)["decoded"]
+        change_outs = [vout for vout in tx["vout"] if vout["scriptPubKey"]["address"] != legacy_dest]
+        assert_equal(len(change_outs), 1)
+        assert change_outs[0]["scriptPubKey"]["address"].startswith("bcrt1z"), (
+            f"Expected PQ change output, got {change_outs[0]['scriptPubKey']['address']}"
+        )
+        self.generate(node, 1)
+
+        # Explicit change_type override is still respected.
+        res = mixed.send(outputs=[{legacy_dest: Decimal("1")}], change_type="legacy")
+        tx2 = mixed.gettransaction(txid=res["txid"], verbose=True)["decoded"]
+        change_outs2 = [vout for vout in tx2["vout"] if vout["scriptPubKey"]["address"] != legacy_dest]
+        assert_equal(len(change_outs2), 1)
+        assert not change_outs2[0]["scriptPubKey"]["address"].startswith("bcrt1z")
+        self.generate(node, 1)
 
     def test_encryption(self):
         self.log.info("An encrypted wallet keeps its PQ HD node encrypted")
