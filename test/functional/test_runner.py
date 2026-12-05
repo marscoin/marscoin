@@ -323,6 +323,7 @@ BASE_SCRIPTS = [
     'p2p_leak.py',
     'wallet_encryption.py --legacy-wallet',
     'wallet_encryption.py --descriptors',
+    'feature_pq_migration.py',
     'feature_pq_rescue.py',
     'wallet_pq_safety.py --legacy-wallet',
     'wallet_pq_safety.py --descriptors',
