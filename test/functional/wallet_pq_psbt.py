@@ -48,43 +48,45 @@ class WalletPQPSBTTest(BitcoinTestFramework):
         wb = node.get_wallet_rpc("bob")
         ww = node.get_wallet_rpc("watch")
 
-        # Export Alice's PUBLIC wpq() descriptors into watch-only wallet
-        pub_descs = [
-            {
-                "desc": d["desc"],
-                "timestamp": 0,
-                "active": True,
-                "internal": d.get("internal", False),
-                "range": d.get("range", [0, 100]),
-            }
-            for d in wa.listdescriptors(private=False)["descriptors"]
-            if d["desc"].startswith("wpq(")
-        ]
-        assert_greater_than(len(pub_descs), 0)
-        imp = ww.importdescriptors(pub_descs)
+        alice_miner = wa.getnewpqaddress()["address"]
+        alice_watch_addr = wa.getnewpqaddress()["address"]
+        # Hash-based wpq() is hardened-only (no public derivation), so watch-only
+        # wallets import exported P2WPQH addresses via addr() descriptors.
+        desc_info = node.getdescriptorinfo(f"addr({alice_watch_addr})")
+        imp = ww.importdescriptors([{"desc": desc_info["descriptor"], "timestamp": 0}])
         assert all(r["success"] for r in imp), imp
 
-        alice_miner = wa.getnewpqaddress()["address"]
         self.generatetoaddress(node, 110, alice_miner)
 
-        # Fund Bob with a PQ UTXO too for 2-party combinepsbt test
+        # Fund Alice's watched PQ address, Bob's PQ address, and 8 small PQ outputs for Alice
+        wa.sendtoaddress(alice_watch_addr, 2.0)
         bob_addr = wb.getnewpqaddress()["address"]
         wa.sendtoaddress(bob_addr, 5.0)
-        # Fund 8 small PQ outputs for Alice (1 per sighash mode + missing-utxo test)
         for _ in range(8):
             a = wa.getnewpqaddress()["address"]
             wa.sendtoaddress(a, 1.0)
         self.generatetoaddress(node, 1, alice_miner)
         ww.rescanblockchain(0)
 
-        # 1. Watch-only creates unsigned PSBT -> Alice signs unfinalized -> inspect MARSPQ -> finalize -> broadcast
+        # 1. Watch-only creates unsigned PSBT -> Alice updates (sign=False -> MARSPQ 0x01) ->
+        #    Alice signs unfinalized (sign=True, finalize=False -> MARSPQ 0x02) -> finalize -> broadcast
         dest = wb.getnewpqaddress()["address"]
-        funded = ww.walletcreatefundedpsbt([], [{dest: Decimal("0.5")}], 0, {"includeWatching": True})
+        change_pq = wa.getnewpqaddress()["address"]
+        funded = ww.walletcreatefundedpsbt(
+            [],
+            [{dest: Decimal("0.5")}],
+            0,
+            {"includeWatching": True, "changeAddress": change_pq},
+        )
         psbt_unsigned = funded["psbt"]
 
-        dec_u = node.decodepsbt(psbt_unsigned)
+        # Updater pass (sign=False) attaches MARSPQ subtype 0x01 (pubkey) without signing
+        upd_only = wa.walletprocesspsbt(psbt_unsigned, False, "DEFAULT", True, False)
+        assert_equal(upd_only["complete"], False)
+        dec_u = node.decodepsbt(upd_only["psbt"])
         props_u = dec_u["inputs"][0].get("proprietary", [])
         assert any(p["identifier"] == MARSPQ_HEX and p["subtype"] == 1 for p in props_u), props_u
+        assert not any(p["identifier"] == MARSPQ_HEX and p["subtype"] == 2 for p in props_u), props_u
 
         signed_partial = wa.walletprocesspsbt(psbt_unsigned, True, "DEFAULT", True, False)
         assert_equal(signed_partial["complete"], False)

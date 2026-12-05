@@ -74,7 +74,7 @@ def make_p2wpqh_script(fill: int) -> bytes:
 
 def tx_dict_for_digest(tx: CTransaction, skip_vout: int = -1) -> dict:
     return {
-        "version": tx.nVersion,
+        "version": tx.version,
         "locktime": tx.nLockTime,
         "inputs": [
             {
@@ -97,7 +97,7 @@ def tx_dict_for_digest(tx: CTransaction, skip_vout: int = -1) -> dict:
 
 def make_p2pkh_spend(txid_hex: str, vout: int, value_sats: int, dest_spk: bytes) -> CTransaction:
     tx = CTransaction()
-    tx.nVersion = 2
+    tx.version = 2
     tx.vin = [CTxIn(COutPoint(int(txid_hex, 16), vout), b"", 0xFFFFFFFE)]
     tx.vout = [CTxOut(value_sats, dest_spk)]
     return tx
@@ -245,7 +245,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         dummy_sdp = bytes.fromhex("88" * 32)
         utxo = next(u for u in w.listunspent() if u["amount"] >= 5)
         agg = CTransaction()
-        agg.nVersion = 2
+        agg.version = 2
         agg.vin = [CTxIn(COutPoint(int(utxo["txid"], 16), utxo["vout"]), b"", 0xFFFFFFFE)]
         agg.vout = [
             CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_02)),
@@ -273,7 +273,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         ub_aid = bytes.fromhex("77" * 32)
         utxo2 = next(u for u in w.listunspent() if u["amount"] >= 5)
         ub_tx = CTransaction()
-        ub_tx.nVersion = 2
+        ub_tx.version = 2
         ub_tx.vin = [CTxIn(COutPoint(int(utxo2["txid"], 16), utxo2["vout"]), b"", 0xFFFFFFFE)]
         ub_tx.vout = [
             CTxOut(COMMIT_BURN - 1, ref.build_commitment_script(ub_aid, dummy_sdp)),
@@ -304,7 +304,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         # Attacker posts a LATER front-run commitment for aid_02 at height 109
         utxo3 = next(u for u in w.listunspent() if u["amount"] >= 5)
         fr_tx = CTransaction()
-        fr_tx.nVersion = 2
+        fr_tx.version = 2
         fr_tx.vin = [CTxIn(COutPoint(int(utxo3["txid"], 16), utxo3["vout"]), b"", 0xFFFFFFFE)]
         fr_tx.vout = [
             CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_attacker)),
