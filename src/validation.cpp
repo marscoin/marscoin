@@ -800,7 +800,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "coinbase");
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
-    const Consensus::Params& rescue_params{m_chainman.GetConsensus()};
+    const Consensus::Params& rescue_params{m_active_chainstate.m_chainman.GetConsensus()};
     const int next_block_height{m_active_chainstate.m_chain.Height() + 1};
     std::string reason;
     if (m_pool.m_opts.require_standard && !IsStandardTx(
