@@ -90,8 +90,11 @@ public:
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_NONE);
         consensus.script_flag_exceptions.emplace( // Taproot exception
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS);
-        consensus.BIP34Height = 227931;
-        consensus.BIP34Hash = uint256{"000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8"};
+        // BIP34Height is bound to nPQWitnessActivationHeight below (WO-010 / MQ-53):
+        // 709 historical mainnet blocks in 940,187..946,528 lack a BIP34 coinbase height
+        // push (see doc/bip30-bip34-scan-2026-12.md).
+        consensus.BIP34Height = std::numeric_limits<int>::max();
+        consensus.BIP34Hash = uint256{};
         consensus.BIP65Height = 388381; // 000000000000000004c2b624ed5d7756c508d90fd0da2c7c679febfa6c4735f0
         consensus.BIP66Height = 363725; // 00000000000000000379eaa19dce8c9b722d46ae6a57c2f1a988119488b50931
         consensus.CSVHeight = 419328; // 000000000000000004a1b34462cb8aeebd5799177f7a29cf28f2d1961716b5b5
@@ -124,6 +127,9 @@ public:
 
         consensus.nABWLActivationHeight = 0; // Not activated on mainnet yet
         consensus.nPQWitnessActivationHeight = 0; // Not activated on mainnet yet
+        if (consensus.nPQWitnessActivationHeight > 0) {
+            consensus.BIP34Height = consensus.nPQWitnessActivationHeight;
+        }
 
         consensus.nAuxpowChainId = 0x029c;
         consensus.nAuxpowStartHeight = 3145555;
@@ -248,8 +254,8 @@ public:
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_NONE);
         consensus.script_flag_exceptions.emplace( // Taproot exception
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS);
-        consensus.BIP34Height = 21111;
-        consensus.BIP34Hash = uint256{"0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8"};
+        consensus.BIP34Height = 1; // Active alongside nPQWitnessActivationHeight on testnet (WO-010 / MQ-53)
+        consensus.BIP34Hash = uint256{};
         consensus.BIP65Height = 581885; // 00000000007f6655f22f98e72ed80d8b06dc761d5da09df0fa1dc4be4f861eb6
         consensus.BIP66Height = 330776; // 000000002104c8c45e99a8853285a3b592602a3ccde2b832481da85e9e4ba182
         consensus.CSVHeight = std::numeric_limits<uint32_t>::max();

@@ -79,10 +79,6 @@ class CBrokenBlock(CBlock):
 
 
 DUPLICATE_COINBASE_SCRIPT_SIG = b'\x01\x78'  # Valid for block at height 120
-# Marscoin enforces neither BIP30 (no overwriting an unspent transaction) nor
-# BIP34 (height in the coinbase) since db5c033f96. The cases that expect them
-# are skipped until they are back (work order MQ-53).
-ENFORCES_BIP30_BIP34 = False
 
 
 class FullBlockTest(BitcoinTestFramework):
@@ -837,17 +833,14 @@ class FullBlockTest(BitcoinTestFramework):
         # the second one should be rejected. See also CVE-2012-1909.
         #
         self.log.info("Reject a block with a transaction with a duplicate hash of a previous transaction (BIP30)")
-        if ENFORCES_BIP30_BIP34:
-            self.move_tip(60)
-            b61 = self.next_block(61)
-            b61.vtx[0].vin[0].scriptSig = DUPLICATE_COINBASE_SCRIPT_SIG
-            b61.vtx[0].rehash()
-            b61 = self.update_block(61, [])
-            assert_equal(duplicate_tx.serialize(), b61.vtx[0].serialize())
-            # BIP30 is always checked on regtest, regardless of the BIP34 activation height
-            self.send_blocks([b61], success=False, reject_reason='bad-txns-BIP30', reconnect=True)
-        else:
-            self.log.info("  skipped: Marscoin doesn't enforce BIP30 (MQ-53)")
+        self.move_tip(60)
+        b61 = self.next_block(61)
+        b61.vtx[0].vin[0].scriptSig = DUPLICATE_COINBASE_SCRIPT_SIG
+        b61.vtx[0].rehash()
+        b61 = self.update_block(61, [])
+        assert_equal(duplicate_tx.serialize(), b61.vtx[0].serialize())
+        # BIP30 is always checked on regtest, regardless of the BIP34 activation height
+        self.send_blocks([b61], success=False, reject_reason='bad-txns-BIP30', reconnect=True)
 
         # Test BIP30 (allow duplicate if spent)
         #
@@ -1324,16 +1317,13 @@ class FullBlockTest(BitcoinTestFramework):
         b_v1 = self.next_block('b_v1', version=1)
         self.send_blocks([b_v1], success=False, force_send=True, reject_reason='late-legacy-block', reconnect=True)
 
-        if ENFORCES_BIP30_BIP34:
-            self.move_tip(chain1_tip + 2)
-            b_cb34 = self.next_block('b_cb34')
-            b_cb34.vtx[0].vin[0].scriptSig = b_cb34.vtx[0].vin[0].scriptSig[:-1]
-            b_cb34.vtx[0].rehash()
-            b_cb34.hashMerkleRoot = b_cb34.calc_merkle_root()
-            b_cb34.solve()
-            self.send_blocks([b_cb34], success=False, reject_reason='bad-cb-height', reconnect=True)
-        else:
-            self.log.info("Reject a block whose coinbase lacks its height (BIP34): skipped, not enforced (MQ-53)")
+        self.move_tip(chain1_tip + 2)
+        b_cb34 = self.next_block('b_cb34')
+        b_cb34.vtx[0].vin[0].scriptSig = b_cb34.vtx[0].vin[0].scriptSig[:-1]
+        b_cb34.vtx[0].rehash()
+        b_cb34.hashMerkleRoot = b_cb34.calc_merkle_root()
+        b_cb34.solve()
+        self.send_blocks([b_cb34], success=False, reject_reason='bad-cb-height', reconnect=True)
 
     # Helper methods
     ################
