@@ -438,6 +438,28 @@ bool WalletBatch::ListPlaintextPQKeyPrograms(std::vector<uint256>& programs)
     return true;
 }
 
+bool WalletBatch::ListAllPQKeyPrograms(std::vector<uint256>& programs)
+{
+    for (const std::string& key_type : {DBKeys::PQKEY, DBKeys::CRYPTED_PQKEY}) {
+        DataStream prefix;
+        prefix << key_type;
+        std::unique_ptr<DatabaseCursor> cursor = m_batch->GetNewPrefixCursor(prefix);
+        if (!cursor) return false;
+        while (true) {
+            DataStream key, value;
+            const DatabaseCursor::Status status = cursor->Next(key, value);
+            if (status == DatabaseCursor::Status::DONE) break;
+            if (status == DatabaseCursor::Status::FAIL) return false;
+            std::string type;
+            uint256 program;
+            key >> type >> program;
+            if (type != key_type) continue;
+            programs.push_back(program);
+        }
+    }
+    return true;
+}
+
 bool WalletBatch::WriteLockedUTXO(const COutPoint& output)
 {
     return WriteIC(std::make_pair(DBKeys::LOCKED_UTXO, std::make_pair(output.hash, output.n)), uint8_t{'1'});
@@ -1379,6 +1401,18 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         // may reference the unknown descriptor's ID which can result in a misleading corruption error
         // when in reality the wallet is simply too new.
         if (result == DBErrors::UNKNOWN_DESCRIPTOR) return result;
+
+        // Load standalone pre-HD pqkey/cpqkey program hashes into RAM once (WO-019 / MQ-23)
+        // so CWallet::IsMine() performs zero database reads.
+        std::vector<uint256> pq_programs;
+        if (ListAllPQKeyPrograms(pq_programs)) {
+            for (const uint256& prog : pq_programs) {
+                pwallet->CachePQKeyProgram(prog);
+            }
+        } else {
+            pwallet->WalletLogPrintf("Error scanning standalone post-quantum key records\n");
+            result = std::max(DBErrors::CORRUPT, result);
+        }
 
         // Load address book
         result = std::max(LoadAddressBookRecords(pwallet, *m_batch), result);

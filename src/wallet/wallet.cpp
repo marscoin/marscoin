@@ -3835,18 +3835,28 @@ bool CWallet::AddPQKey(const uint256& program, uint8_t param_set_id,
     if (!PQSecretMatchesPubKey(param_set_id, privkey, pubkey)) return false;
     WalletBatch batch(GetDatabase());
     if (!IsCrypted()) {
-        return batch.WritePQKey(program, param_set_id, pubkey, privkey);
+        if (!batch.WritePQKey(program, param_set_id, pubkey, privkey)) return false;
+        m_cached_pq_programs.insert(program);
+        return true;
     }
     if (vMasterKey.empty()) return false;
     std::vector<unsigned char> crypted;
     if (!EncryptPQSecret(vMasterKey, program, privkey, crypted)) return false;
-    return batch.WriteCryptedPQKey(program, param_set_id, pubkey, crypted);
+    if (!batch.WriteCryptedPQKey(program, param_set_id, pubkey, crypted)) return false;
+    m_cached_pq_programs.insert(program);
+    return true;
+}
+
+void CWallet::CachePQKeyProgram(const uint256& program)
+{
+    AssertLockHeld(cs_wallet);
+    m_cached_pq_programs.insert(program);
 }
 
 bool CWallet::HavePQKey(const uint256& program) const
 {
-    WalletBatch batch(GetDatabase());
-    return batch.HasPQKey(program);
+    LOCK(cs_wallet);
+    return m_cached_pq_programs.count(program) > 0;
 }
 
 bool CWallet::GetPQKey(const uint256& program, PQKeyData& key) const

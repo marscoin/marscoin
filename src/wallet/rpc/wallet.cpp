@@ -290,53 +290,13 @@ static RPCHelpMan getnewpqaddress()
             }
             return result;
         }
-        // Legacy wallets have no descriptors: generate a random key pair.
-        EnsureWalletIsUnlocked(*pwallet);
+        // Legacy (BDB) wallets cannot derive backed-up wpq() HD keys (D-11 / WO-019 / MQ-23).
+        // Existing pre-upgrade standalone pqkey/cpqkey records remain spendable.
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "Legacy wallets cannot generate new post-quantum addresses (descriptor wallet required). "
+            "Run `migratewallet` to convert this wallet to a descriptor wallet, then call `getnewpqaddress` again. "
+            "Any existing pre-upgrade standalone PQ keys remain spendable.");
     }
-
-    // Generate SPHINCS+ keypair
-    std::vector<unsigned char> pubkey;
-    std::vector<unsigned char> privkey;
-    std::string keygen_error;
-    if (!pq::sphincs::GenerateKeypair(pq::sphincs::ParameterSet::SLH_DSA_SHA2_128S, pubkey, privkey, keygen_error)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to generate SPHINCS+ keypair: " + keygen_error);
-    }
-
-    // Compute witness v2 program: SHA256(param_set_id || pubkey)
-    const uint8_t param_set_id = static_cast<uint8_t>(pq::sphincs::ParameterSet::SLH_DSA_SHA2_128S);
-    uint256 program;
-    CSHA256().Write(&param_set_id, 1)
-             .Write(pubkey.data(), pubkey.size())
-             .Finalize(program.begin());
-
-    // Create the destination and encode address
-    WitnessV2PQ pq_dest(program);
-    CTxDestination dest = pq_dest;
-    std::string address = EncodeDestination(dest);
-
-    // Store the PQ keypair in the wallet database (encrypted if the wallet is encrypted)
-    {
-        LOCK(pwallet->cs_wallet);
-
-        // The wallet may have been locked since the check above
-        EnsureWalletIsUnlocked(*pwallet);
-        const bool stored = pwallet->AddPQKey(program, param_set_id, pubkey, privkey);
-        memory_cleanse(privkey.data(), privkey.size());
-        if (!stored) {
-            throw JSONRPCError(RPC_WALLET_ERROR, "Failed to store SPHINCS+ key in wallet database");
-        }
-
-        // Add to address book with label
-        pwallet->SetAddressBook(dest, label, wallet::AddressPurpose::RECEIVE);
-    }
-
-    // Build response
-    UniValue result(UniValue::VOBJ);
-    result.pushKV("address", address);
-    result.pushKV("pubkey", HexStr(pubkey));
-    result.pushKV("parameter_set", pq::sphincs::ParameterSetName(pq::sphincs::ParameterSet::SLH_DSA_SHA2_128S));
-    result.pushKV("program", HexStr(program));
-    return result;
 },
     };
 }

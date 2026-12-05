@@ -495,6 +495,10 @@ public:
     std::map<CTxDestination, CAddressBookData> m_address_book GUARDED_BY(cs_wallet);
     const CAddressBookData* FindAddressBookEntry(const CTxDestination&, bool allow_change = false) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
+    /** In-memory cache of pre-HD standalone pqkey/cpqkey witness v2 programs loaded
+     *  once at wallet open so IsMine() performs zero database reads (WO-019 / MQ-23). */
+    std::set<uint256> m_cached_pq_programs GUARDED_BY(cs_wallet);
+
     /** Set of Coins owned by this wallet that we won't try to spend from. A
      * Coin may be locked if it has already been used to fund a transaction
      * that hasn't confirmed yet. We wouldn't consider the Coin spent already,
@@ -600,8 +604,10 @@ public:
     bool AddPQKey(const uint256& program, uint8_t param_set_id,
                   const std::vector<unsigned char>& pubkey,
                   const std::vector<unsigned char>& privkey) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    //! Whether the wallet holds a post-quantum key for this witness v2 program.
+    //! Whether the wallet holds a standalone post-quantum key for this witness v2 program (0 DB reads).
     bool HavePQKey(const uint256& program) const;
+    //! Record a standalone pqkey/cpqkey witness v2 program in the in-memory cache at wallet load.
+    void CachePQKeyProgram(const uint256& program) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     //! Fetch a post-quantum keypair, decrypting it if needed. Fails if the key is
     //! encrypted and the wallet is locked.
     bool GetPQKey(const uint256& program, PQKeyData& key) const;

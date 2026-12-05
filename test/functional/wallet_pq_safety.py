@@ -103,6 +103,12 @@ class WalletPQSafetyTest(BitcoinTestFramework):
     def run_test(self):
         node0, node1 = self.nodes
         node0.createwallet("pq")
+        if not self.options.descriptors:
+            # WO-019 / MQ-23 (D-11): legacy BDB wallets refuse new PQ key generation
+            # and direct users to migratewallet.
+            assert_raises_rpc_error(-4, "migratewallet", node0.get_wallet_rpc("pq").getnewpqaddress)
+            self.test_taproot_hrp1pq(node0)
+            return
         try:
             node0.get_wallet_rpc("pq").getnewpqaddress()
         except Exception as e:

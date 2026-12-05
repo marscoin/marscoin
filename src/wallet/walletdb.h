@@ -304,6 +304,8 @@ public:
     bool HasPQKey(const uint256& program);
     //! Programs of all unencrypted PQ key records.
     bool ListPlaintextPQKeyPrograms(std::vector<uint256>& programs);
+    //! Programs of all standalone PQ key records (both "pqkey" and "cpqkey").
+    bool ListAllPQKeyPrograms(std::vector<uint256>& programs);
 
     bool WriteLockedUTXO(const COutPoint& output);
     bool EraseLockedUTXO(const COutPoint& output);
