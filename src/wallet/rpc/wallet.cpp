@@ -1648,6 +1648,11 @@ RPCHelpMan abortrescan();
 // auxpow
 RPCHelpMan getauxblock();
 
+// rescue (WO-015)
+RPCHelpMan buildrescueplan();
+RPCHelpMan postrescuecommitment();
+RPCHelpMan broadcastrescuereveal();
+
 Span<const CRPCCommand> GetWalletRPCCommands()
 {
     static const CRPCCommand commands[]{
@@ -1678,6 +1683,9 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &getnewpqaddress},
         {"wallet", &getquantummigrationstatus},
         {"wallet", &migratetopq},
+        {"wallet", &buildrescueplan},
+        {"wallet", &postrescuecommitment},
+        {"wallet", &broadcastrescuereveal},
         {"wallet", &getwalletinfo},
         {"wallet", &importaddress},
         {"wallet", &importdescriptors},

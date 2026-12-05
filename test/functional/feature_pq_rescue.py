@@ -198,10 +198,27 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         txid1, vout1 = fund_addr(addr1)
         txid_s, vout_s = fund_addr(addr_solo)
         txid_c, vout_c = fund_addr(addr_cut)
+        # Also fund a wallet-owned P2PKH UTXO in a separate holder wallet for WO-015 RPC round-trip
+        node.createwallet(wallet_name="rescue_holder", descriptors=True)
+        w_holder = node.get_wallet_rpc("rescue_holder")
+        holder_legacy_addr = w_holder.getnewaddress("legacy_coin", "legacy")
+        w.sendtoaddress(holder_legacy_addr, 3.0)
         # Also fund a pure PQ UTXO for cutoff test
         pq_dest_addr = w.getnewpqaddress()["address"]
         pq_dest_spk = bytes.fromhex(w.getaddressinfo(pq_dest_addr)["scriptPubKey"])
         self.generatetoaddress(node, 1, pq_miner_addr)  # height 106
+
+        # Build multi-tier type 0x01 rescue plan BEFORE H_BG via buildrescueplan RPC
+        node.createwallet(wallet_name="rescue_rpc_dest", descriptors=True)
+        w_dest = node.get_wallet_rpc("rescue_rpc_dest")
+        dest_pq2 = w_dest.getnewpqaddress()["address"]
+        holder_plan = w_holder.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3, 5]})
+        assert_equal(holder_plan["version"], 1)
+        assert_equal(len(holder_plan["plans"]), 1)
+        assert_equal(len(holder_plan["plans"][0]["variants"]), 3)
+        assert_equal(holder_plan["plans"][0]["variants"][1]["complete"], True)
+        # Must REFUSE broadcastrescuereveal before H_BG (protects secret X from early leak!)
+        assert_raises_rpc_error(-4, "before break-glass", w_holder.broadcastrescuereveal, holder_plan, 1)
 
         # Build 2-tx batch reveal set for type 0x02 + a 3rd dummy leaf for depth-2 proof
         rev_tx0 = make_p2pkh_spend(txid0, vout0, fund_val - 20_000, pq_dest_spk)
@@ -277,7 +294,11 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         # Test persistence across node restart
         self.restart_node(0, self.extra_args[0])
         node.loadwallet("rescue_w")
+        node.loadwallet("rescue_holder")
+        node.loadwallet("rescue_rpc_dest")
         w = node.get_wallet_rpc("rescue_w")
+        w_holder = node.get_wallet_rpc("rescue_holder")
+        w_dest = node.get_wallet_rpc("rescue_rpc_dest")
         assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
 
         # Attacker posts a LATER front-run commitment for aid_02 at height 109
@@ -383,6 +404,59 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         assert_equal(info_exp["consumed"], True)
         assert_equal(info_exp["permanently_closed"], True)
         assert "active" not in info_exp
+
+        # --- WO-015 wallet RPCs: postrescuecommitment, broadcastrescuereveal, same-seed 0x03 refusal ---
+        hp = holder_plan["plans"][0]
+        pc = w.postrescuecommitment(hp["aid"], hp["sdp"])
+        assert_equal(pc["aid"], hp["aid"])
+        assert_equal(pc["sdp"], hp["sdp"])
+        self.generatetoaddress(node, 1, pq_miner_addr)
+        assert_equal(node.getrescuecommitment(hp["aid"])["found"], True)
+
+        # Immature reveal rejected by broadcastrescuereveal (via MemPoolAccept)
+        assert_raises_rpc_error(-26, "bad-txns-rescue-commitment-immature", w_holder.broadcastrescuereveal, holder_plan, 1)
+
+        # Wait D_DELAY blocks for maturity, then broadcast tier 1 (3 sat/vB) cleanly!
+        self.generatetoaddress(node, D_DELAY - 1, pq_miner_addr)
+        br = w_holder.broadcastrescuereveal(holder_plan, 1)
+        assert_equal(len(br["txids"]), 1)
+        self.generatetoaddress(node, 1, pq_miner_addr)
+        assert_equal(node.getrescuecommitment(hp["aid"])["consumed"], True)
+        assert w_dest.getbalance() > 2.99
+
+        # Verify buildrescueplan strictly refuses type 0x03 paying to an address derived from the SAME seed!
+        # Vector from src/test/data/pq_hd_vectors.json: seed 0001..0f -> m/107h/0h/0h/0h program
+        from test_framework.segwit_addr import encode_segwit_address
+        same_seed = "000102030405060708090a0b0c0d0e0f"
+        same_seed_prog = bytes.fromhex("6f2ac707af533d8e9f56801c08adb7cb64cfe4def7db8727ae5af8090473adb1")
+        same_seed_addr = encode_segwit_address("bcrt", 2, same_seed_prog)
+        assert_raises_rpc_error(
+            -4,
+            "REFUSED: type 0x03 seed rescue",
+            w.buildrescueplan,
+            same_seed_addr,
+            {"secret_type": "seed", "secret_hex": same_seed, "input_paths": {}},
+        )
+
+        # Verify stateless aggregator script builder + dry-run batch queue
+        agg_path = Path(__file__).resolve().parents[2] / "contrib" / "rescue-aggregator" / "aggregator.py"
+        agg_spec = importlib.util.spec_from_file_location("rescue_agg", agg_path)
+        agg_mod = importlib.util.module_from_spec(agg_spec)
+        agg_spec.loader.exec_module(agg_mod)
+        agg_state = agg_mod.AggregatorState(rpc=None, max_batch=2, burn_sats=COMMIT_BURN, fee_sats=50_000, dry_run=True)
+        r1 = agg_state.enqueue("aa" * 32, "bb" * 32)
+        assert_equal(r1["queued"], True)
+        assert_equal(r1["txid"], None)
+        r2 = agg_state.enqueue("aa" * 32, "bb" * 32)
+        assert_equal(r2["duplicate"], True)
+        r3 = agg_state.enqueue("cc" * 32, "dd" * 32)
+        assert r3["txid"] is not None and r3["txid"].startswith("dry-run-")
+        assert_equal(agg_state.batches_sent, 1)
+
+        # Also test buildrescueplan on destination wallet (0 legacy inputs -> clean empty plans)
+        empty_plan = w_dest.buildrescueplan(dest_pq2)
+        assert_equal(empty_plan["version"], 1)
+        assert_equal(empty_plan["plans"], [])
 
         self.log.info("feature_pq_rescue: ALL CHECKS PASSED")
 

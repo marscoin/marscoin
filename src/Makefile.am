@@ -538,6 +538,7 @@ libmarscoin_wallet_a_SOURCES = \
   wallet/rpc/signmessage.cpp \
   wallet/rpc/transactions.cpp \
   wallet/rpc/util.cpp \
+  wallet/rpc/rescue.cpp \
   wallet/rpc/wallet.cpp \
   wallet/scriptpubkeyman.cpp \
   wallet/spend.cpp \
