@@ -159,6 +159,15 @@ public:
         std::optional<int> abwl_activation_height{};
         //! Override nPQWitnessActivationHeight. 0 disables.
         std::optional<int> pqwitness_activation_height{};
+        //! Override nRescueHeight (H_r). 0 disables.
+        std::optional<int> rescue_activation_height{};
+        //! Override nBreakGlassHeight (H_bg). 0 disables (default).
+        std::optional<int> breakglass_activation_height{};
+        //! Optional overrides for rescue D, E, W, L timing constants (regtest-only).
+        std::optional<int> rescue_reveal_delay{};
+        std::optional<int> rescue_commit_lifetime{};
+        std::optional<int> rescue_key_grace_period{};
+        std::optional<int> rescue_breakglass_lead{};
     };
 
     /**
@@ -169,6 +178,7 @@ public:
         std::optional<int> randomx_key_binding_height{};
         std::optional<int> randomx_seed_epoch{};
         std::optional<int> randomx_seed_lag{};
+        std::optional<int> breakglass_activation_height{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);

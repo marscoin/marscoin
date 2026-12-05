@@ -62,11 +62,32 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
             options.abwl_activation_height = height;
         } else if (deployment_name == "pqwitness") {
             options.pqwitness_activation_height = height;
+        } else if (deployment_name == "rescue") {
+            options.rescue_activation_height = height;
+        } else if (deployment_name == "breakglass") {
+            options.breakglass_activation_height = height;
         } else if (const auto buried_deployment = GetBuriedDeployment(deployment_name)) {
             options.activation_heights[*buried_deployment] = height;
         } else {
             throw std::runtime_error(strprintf("Invalid name (%s) for -testactivationheight=name@height.", arg));
         }
+    }
+
+    if (auto rp = args.GetArg("-testrescueparams")) {
+        const auto parts = SplitString(*rp, ':');
+        if (parts.size() != 4) {
+            throw std::runtime_error(strprintf("Invalid format (%s) for -testrescueparams=D:E:W:L.", *rp));
+        }
+        int32_t d{0}, e{0}, w{0}, l{0};
+        if (!ParseInt32(parts[0], &d) || !ParseInt32(parts[1], &e) ||
+            !ParseInt32(parts[2], &w) || !ParseInt32(parts[3], &l) ||
+            d < 1 || e < d || w < 0 || l < 0) {
+            throw std::runtime_error(strprintf("Invalid values (%s) for -testrescueparams=D:E:W:L (require D>=1, E>=D, W>=0, L>=0).", *rp));
+        }
+        options.rescue_reveal_delay = d;
+        options.rescue_commit_lifetime = e;
+        options.rescue_key_grace_period = w;
+        options.rescue_breakglass_lead = l;
     }
 
     if (!args.IsArgSet("-vbparams")) return;
@@ -119,6 +140,10 @@ void ReadMarsqnetArgs(const ArgsManager& args, CChainParams::MarsqnetOptions& op
     if (auto value{args.GetIntArg("-randomxseedlag")}) {
         if (*value < 1 || *value > 1'000'000) throw std::runtime_error("Invalid -randomxseedlag");
         options.randomx_seed_lag = static_cast<int>(*value);
+    }
+    if (auto value{args.GetIntArg("-marsqnetbreakglassheight")}) {
+        if (*value < 0 || *value >= std::numeric_limits<int>::max()) throw std::runtime_error("Invalid -marsqnetbreakglassheight");
+        options.breakglass_activation_height = static_cast<int>(*value);
     }
 }
 

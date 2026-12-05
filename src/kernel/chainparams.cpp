@@ -127,6 +127,8 @@ public:
 
         consensus.nABWLActivationHeight = 0; // Not activated on mainnet yet
         consensus.nPQWitnessActivationHeight = 0; // Not activated on mainnet yet
+        consensus.nRescueHeight = consensus.nPQWitnessActivationHeight; // H_r ships with H_pq (D-07)
+        consensus.nBreakGlassHeight = 0; // ALWAYS 0 in normal releases (D-07 / MQ-38)
         if (consensus.nPQWitnessActivationHeight > 0) {
             consensus.BIP34Height = consensus.nPQWitnessActivationHeight;
         }
@@ -288,6 +290,8 @@ public:
 
         consensus.nABWLActivationHeight = 1; // Active from genesis on testnet/marsqnet
         consensus.nPQWitnessActivationHeight = 1; // Active from genesis on testnet/marsqnet
+        consensus.nRescueHeight = 1; // Pre-emptive rescue commitment indexing active on testnet
+        consensus.nBreakGlassHeight = 0; // ALWAYS 0 in normal releases
 
         consensus.nAuxpowChainId = 0x029d;
         consensus.nAuxpowStartHeight = std::numeric_limits<int>::max();
@@ -609,6 +613,12 @@ public:
 
         consensus.nABWLActivationHeight = opts.abwl_activation_height.value_or(1); // Active from genesis on regtest unless overridden
         consensus.nPQWitnessActivationHeight = opts.pqwitness_activation_height.value_or(1); // Active from genesis on regtest unless overridden
+        consensus.nRescueHeight = opts.rescue_activation_height.value_or(1); // Active from height 1 on regtest unless overridden
+        consensus.nBreakGlassHeight = opts.breakglass_activation_height.value_or(0); // Armed but inactive unless overridden
+        consensus.nRescueRevealDelay = opts.rescue_reveal_delay.value_or(10);
+        consensus.nRescueCommitLifetime = opts.rescue_commit_lifetime.value_or(100);
+        consensus.nRescueKeyGracePeriod = opts.rescue_key_grace_period.value_or(20);
+        consensus.nRescueBreakGlassLead = opts.rescue_breakglass_lead.value_or(20);
 
         consensus.nAuxpowStartHeight = 0;
         consensus.nAuxpowChainId = 0x0001;
@@ -771,6 +781,8 @@ public:
 
         consensus.nABWLActivationHeight = 1; // ABWL active from height 1
         consensus.nPQWitnessActivationHeight = 1; // P2WPQH (witness v2) enforced from height 1
+        consensus.nRescueHeight = 1; // Emergency rescue commitment indexing active from height 1
+        consensus.nBreakGlassHeight = opts.breakglass_activation_height.value_or(0); // 0 unless staging dry run
 
         consensus.nAuxpowStartHeight = 0;
         consensus.nAuxpowChainId = 0x4D51;

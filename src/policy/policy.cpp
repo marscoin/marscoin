@@ -10,6 +10,7 @@
 #include <coins.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
+#include <consensus/rescue.h>
 #include <consensus/validation.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
@@ -91,7 +92,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool rescue_active, CAmount rescue_min_burn)
 {
     if (tx.version > TX_MAX_STANDARD_VERSION || tx.version < 1) {
         reason = "version";
@@ -131,6 +132,21 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     unsigned int nDataOut = 0;
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
+        if (rescue_active) {
+            uint256 aid_unused, sdp_unused;
+            // Canonical MRC v1 commitment outputs paying >= COMMIT_BURN may be
+            // batched many-per-transaction by stateless aggregators (spec section 3.3).
+            if (rescue::ParseCommitmentOutput(txout, rescue_min_burn, aid_unused, sdp_unused)) {
+                continue;
+            }
+            // Canonical value-0 MRR v1 reveal outputs are exempt from MAX_OP_RETURN_RELAY
+            // because multi-claim reveals with depth-12 Merkle proofs routinely exceed 256B
+            // (still chunked in <=520-byte pushes and bounded by MAX_STANDARD_TX_WEIGHT).
+            if (txout.nValue == 0 && rescue::IsRevealScript(txout.scriptPubKey)) {
+                nDataOut++;
+                continue;
+            }
+        }
         if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType)) {
             reason = "scriptpubkey";
             return false;
@@ -147,7 +163,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
         }
     }
 
-    // only one OP_RETURN txout is permitted
+    // only one non-MRC OP_RETURN txout is permitted
     if (nDataOut > 1) {
         reason = "multi-op-return";
         return false;

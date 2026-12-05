@@ -156,6 +156,7 @@ BITCOIN_CORE_H = \
   compressor.h \
   consensus/blockweight.h \
   consensus/consensus.h \
+  consensus/rescue.h \
   consensus/tx_check.h \
   consensus/tx_verify.h \
   core_io.h \
@@ -222,6 +223,7 @@ BITCOIN_CORE_H = \
   node/abort.h \
   node/blockmanager_args.h \
   node/blockstorage.h \
+  node/rescue_db.h \
   node/caches.h \
   node/chainstate.h \
   node/chainstatemanager_args.h \
@@ -448,6 +450,7 @@ libmarscoin_node_a_SOURCES = \
   node/minisketchwrapper.cpp \
   node/peerman_args.cpp \
   node/psbt.cpp \
+  node/rescue_db.cpp \
   node/timeoffsets.cpp \
   node/transaction.cpp \
   node/txreconciliation.cpp \
@@ -733,6 +736,7 @@ libmarscoin_common_a_SOURCES = \
   crypto/pq_hd.cpp \
   crypto/pq_sphincs_random.cpp \
   compressor.cpp \
+  consensus/rescue.cpp \
   core_read.cpp \
   core_write.cpp \
   deploymentinfo.cpp \
@@ -1022,6 +1026,7 @@ libmarscoinkernel_la_SOURCES = \
   coins.cpp \
   compressor.cpp \
   consensus/merkle.cpp \
+  consensus/rescue.cpp \
   consensus/tx_check.cpp \
   consensus/tx_verify.cpp \
   core_read.cpp \
@@ -1039,9 +1044,11 @@ libmarscoinkernel_la_SOURCES = \
   kernel/cs_main.cpp \
   kernel/disconnected_transactions.cpp \
   kernel/mempool_removal_reason.cpp \
+  key.cpp \
   logging.cpp \
   node/blockstorage.cpp \
   node/chainstate.cpp \
+  node/rescue_db.cpp \
   node/utxo_snapshot.cpp \
   policy/feerate.cpp \
   policy/packages.cpp \

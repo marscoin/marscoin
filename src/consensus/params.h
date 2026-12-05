@@ -188,6 +188,43 @@ struct Params {
         return nPQWitnessActivationHeight > 0 && height >= nPQWitnessActivationHeight;
     }
 
+    /**
+     * Emergency rescue commitment indexing activation height (H_r, WO-013 / MQ-36).
+     * 0 = inactive. Ships alongside nPQWitnessActivationHeight so holders can post
+     * pre-emptive MRC commitments before any emergency.
+     */
+    int nRescueHeight{0};
+
+    /**
+     * Break-glass soft-fork activation height (H_bg, WO-014 / MQ-38).
+     * ALWAYS 0 in normal releases; set only by an emergency release (tip + L).
+     */
+    int nBreakGlassHeight{0};
+
+    /** Locked Emergency Rescue timing & burn parameters (doc/quantum-emergency-rescue-v1.md, D-08). */
+    int nRescueRevealDelay{720};          //!< D: blocks between commitment and reveal (~24.6 h)
+    int nRescueCommitLifetime{63000};     //!< E: blocks after max(c, H_bg) until expiry (~89.7 d)
+    int nRescueKeyGracePeriod{10080};     //!< W: grace blocks after H_bg before type 0x01 (~14.3 d)
+    int nRescueBreakGlassLead{1440};      //!< L: emergency lead time (~2 d); mempool cutoff = L/10
+    int64_t nRescueCommitBurn{1000000};   //!< Minimum burned value per MRC output (0.01 MARS)
+
+    bool IsRescueActive(int height) const
+    {
+        return nRescueHeight > 0 && height >= nRescueHeight;
+    }
+
+    bool IsBreakGlassActive(int height) const
+    {
+        return nBreakGlassHeight > 0 && height >= nBreakGlassHeight;
+    }
+
+    bool IsBreakGlassMempoolCutoff(int next_height) const
+    {
+        if (nBreakGlassHeight <= 0) return false;
+        const int cutoff_lead = nRescueBreakGlassLead / 10;
+        return next_height >= nBreakGlassHeight - cutoff_lead;
+    }
+
     /** Auxpow parameters */
     int32_t nAuxpowChainId;
     int nAuxpowStartHeight;

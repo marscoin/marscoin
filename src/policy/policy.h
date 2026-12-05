@@ -136,9 +136,13 @@ static constexpr decltype(CTransaction::version) TX_MAX_STANDARD_VERSION{3};
 
 /**
 * Check for standard transaction types
+* @param[in] rescue_active   When true (H_r active), allows multiple canonical MRC v1
+*                            commitments (nValue >= rescue_min_burn) for aggregator batching,
+*                            and exempts canonical value-0 MRR v1 reveal outputs from
+*                            max_datacarrier_bytes.
 * @return True if all outputs (scriptPubKeys) use only standard transaction forms
 */
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason);
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool rescue_active = false, CAmount rescue_min_burn = 1000000);
 /**
 * Check for standard transaction types
 * @param[in] mapInputs       Map of previous transactions that have outputs we're spending

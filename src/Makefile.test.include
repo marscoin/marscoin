@@ -23,6 +23,7 @@ JSON_TEST_FILES = \
   test/data/key_io_invalid.json \
   test/data/p2wpqh_sighash_vectors.json \
   test/data/pq_hd_vectors.json \
+  test/data/pq_rescue_vectors.json \
   test/data/script_tests.json \
   test/data/sighash.json \
   test/data/slh_dsa_sha2_128s_acvp.json \
@@ -134,6 +135,7 @@ BITCOIN_TESTS =\
   test/pow_tests.cpp \
   test/pq_descriptor_tests.cpp \
   test/pq_hd_tests.cpp \
+  test/pq_rescue_tests.cpp \
   test/pq_sighash_tests.cpp \
   test/prevector_tests.cpp \
   test/raii_event_tests.cpp \

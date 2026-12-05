@@ -139,6 +139,9 @@ static ChainstateLoadResult CompleteChainstateInitialization(
                 return {ChainstateLoadStatus::FAILURE, _("Error initializing block database")};
             }
             assert(chainstate->m_chain.Tip() != nullptr);
+            if (!chainstate->SyncRescueDB()) {
+                return {ChainstateLoadStatus::FAILURE, _("Error synchronizing emergency rescue index. Please restart with -reindex-chainstate.")};
+            }
         }
     }
 

@@ -8,6 +8,7 @@
 #include <auxpow.h>
 #include <chainparams.h>
 #include <consensus/merkle.h>
+#include <consensus/rescue.h>
 #include <net.h>
 #include <node/context.h>
 #include <rpc/blockchain.h>
@@ -69,6 +70,12 @@ const CBlock* AuxpowMiner::getCurrentBlock(ChainstateManager& chainman, Mining& 
                 blocks.clear();
                 mapBlocks.clear();
                 curBlocks.clear();
+            }
+
+            const int next_height = chainman.ActiveHeight() + 1;
+            if (Params().GetConsensus().IsBreakGlassActive(next_height) &&
+                !rescue::IsOutputAllowedUnderBreakGlass(CTxOut{0, scriptPubKey})) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Break-glass active: coinbase payout address must be P2WPQH (witness v2)");
             }
 
             /* Create new block with nonce = 0 and extraNonce = 1.  */

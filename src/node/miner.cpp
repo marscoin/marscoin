@@ -13,6 +13,7 @@
 #include <consensus/blockweight.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/rescue.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
@@ -126,6 +127,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
     CBlockIndex* pindexPrev = m_chainstate.m_chain.Tip();
     assert(pindexPrev != nullptr);
     nHeight = pindexPrev->nHeight + 1;
+
+    if (chainparams.GetConsensus().IsBreakGlassActive(nHeight) &&
+        !rescue::IsOutputAllowedUnderBreakGlass(CTxOut{0, m_options.coinbase_output_script})) {
+        throw std::runtime_error("Break-glass active: coinbase payout script must be P2WPQH (witness v2) or OP_RETURN");
+    }
 
     // Apply adaptive block weight limit if active
     {

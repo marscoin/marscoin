@@ -14,6 +14,7 @@
 #include <common/args.h>
 #include <consensus/amount.h>
 #include <consensus/params.h>
+#include <consensus/rescue.h>
 #include <consensus/validation.h>
 #include <core_io.h>
 #include <deploymentinfo.h>
@@ -1479,9 +1480,144 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_SEGWIT);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TAPROOT);
+
+    const Consensus::Params& cp = chainman.GetConsensus();
+    const int next_height = blockindex ? blockindex->nHeight + 1 : 0;
+    auto push_height_gate = [&](const std::string& name, int gate_height) {
+        if (gate_height <= 0) return;
+        UniValue rv(UniValue::VOBJ);
+        rv.pushKV("type", "buried");
+        rv.pushKV("active", next_height >= gate_height);
+        rv.pushKV("height", gate_height);
+        softforks.pushKV(name, std::move(rv));
+    };
+    push_height_gate("rescue", cp.nRescueHeight);
+    push_height_gate("breakglass", cp.nBreakGlassHeight);
     return softforks;
 }
 } // anon namespace
+
+static RPCHelpMan getrescuecommitment()
+{
+    return RPCHelpMan{"getrescuecommitment",
+        "Returns Emergency Rescue commitment index state for an AID (WO-013 / MQ-36).\n"
+        "AID and SDP are encoded as 64-char raw wire-order hex strings matching MRC v1 scripts.\n",
+        {
+            {"aid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 32-byte AID (TaggedHash(\"Marscoin/Rescue/aid\", type || secret)) in raw wire-order hex"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "aid", "queried AID in wire-order hex"},
+                {RPCResult::Type::BOOL, "found", "whether any commitment for this AID is indexed"},
+                {RPCResult::Type::BOOL, "rescue_active", "whether H_r commitment indexing is active at tip"},
+                {RPCResult::Type::BOOL, "breakglass_active", "whether H_bg break-glass enforcement is active at tip"},
+                {RPCResult::Type::NUM, "tip_height", "active chain tip height"},
+                {RPCResult::Type::BOOL, "consumed", "whether this AID has been revealed in a confirmed block"},
+                {RPCResult::Type::NUM, "consumed_height", /*optional=*/true, "height at which the AID was first revealed"},
+                {RPCResult::Type::BOOL, "permanently_closed", "true once consumed and its consuming commitment has expired"},
+                {RPCResult::Type::OBJ, "active", /*optional=*/true, "currently active (earliest non-expired or consuming) commitment", {
+                    {RPCResult::Type::NUM, "height", "block height of the commitment"},
+                    {RPCResult::Type::NUM, "tx_pos", "transaction index within the block"},
+                    {RPCResult::Type::NUM, "vout_pos", "output index within the transaction"},
+                    {RPCResult::Type::STR_HEX, "sdp", "32-byte SDP in raw wire-order hex"},
+                    {RPCResult::Type::NUM, "maturity_height", "first height where reveal delay D is satisfied (height + D)"},
+                    {RPCResult::Type::BOOL, "mature", "true if next block height >= maturity_height"},
+                    {RPCResult::Type::NUM, "expiry_height", /*optional=*/true, "height at which this commitment expires (omitted while H_bg == 0)"},
+                }},
+                {RPCResult::Type::ARR, "commitments", "all indexed commitments ordered by (height, tx_pos, vout_pos)", {
+                    {RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::NUM, "height", "block height"},
+                        {RPCResult::Type::NUM, "tx_pos", "transaction index"},
+                        {RPCResult::Type::NUM, "vout_pos", "output index"},
+                        {RPCResult::Type::STR_HEX, "sdp", "32-byte SDP in raw wire-order hex"},
+                        {RPCResult::Type::NUM, "maturity_height", "height + D"},
+                        {RPCResult::Type::NUM, "expiry_height", /*optional=*/true, "expiry height (omitted while H_bg == 0)"},
+                        {RPCResult::Type::BOOL, "expired", "true if expired at next block height"},
+                    }},
+                }},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("getrescuecommitment", "\"0000000000000000000000000000000000000000000000000000000000000000\"")
+            + HelpExampleRpc("getrescuecommitment", "\"0000000000000000000000000000000000000000000000000000000000000000\"")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::string aid_hex = request.params[0].get_str();
+            if (aid_hex.size() != 64 || !IsHex(aid_hex)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "aid must be a 64-character hex string");
+            }
+            const auto aid_bytes = ParseHex(aid_hex);
+            uint256 aid;
+            std::memcpy(aid.data(), aid_bytes.data(), 32);
+
+            const ChainstateManager& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            const Chainstate& active_chainstate = chainman.ActiveChainstate();
+            const Consensus::Params& cp = chainman.GetConsensus();
+            const int tip_height = active_chainstate.m_chain.Height();
+            const int next_height = tip_height + 1;
+
+            node::RescueDB* rdb = active_chainstate.GetRescueDB();
+            const auto state_opt = rdb ? rdb->ReadAidState(aid) : std::nullopt;
+
+            UniValue res(UniValue::VOBJ);
+            res.pushKV("aid", HexStr(aid));
+            res.pushKV("found", state_opt.has_value());
+            res.pushKV("rescue_active", cp.IsRescueActive(tip_height));
+            res.pushKV("breakglass_active", cp.IsBreakGlassActive(tip_height));
+            res.pushKV("tip_height", tip_height);
+
+            UniValue list(UniValue::VARR);
+            if (!state_opt) {
+                res.pushKV("consumed", false);
+                res.pushKV("permanently_closed", false);
+                res.pushKV("commitments", std::move(list));
+                return res;
+            }
+
+            const auto& st = *state_opt;
+            res.pushKV("consumed", st.consumed);
+            if (st.consumed) {
+                res.pushKV("consumed_height", st.consumed_height);
+            }
+            const auto active = rescue::FindActiveCommitment(st, next_height, cp);
+            res.pushKV("permanently_closed", st.consumed && !active.has_value());
+
+            if (active) {
+                UniValue aobj(UniValue::VOBJ);
+                const int64_t maturity = int64_t{active->height} + cp.nRescueRevealDelay;
+                aobj.pushKV("height", active->height);
+                aobj.pushKV("tx_pos", static_cast<int64_t>(active->tx_pos));
+                aobj.pushKV("vout_pos", static_cast<int64_t>(active->vout_pos));
+                aobj.pushKV("sdp", HexStr(active->sdp));
+                aobj.pushKV("maturity_height", maturity);
+                aobj.pushKV("mature", next_height >= maturity);
+                if (const auto exp = rescue::CommitmentExpiryHeight(active->height, cp)) {
+                    aobj.pushKV("expiry_height", *exp);
+                }
+                res.pushKV("active", std::move(aobj));
+            }
+
+            for (const auto& c : st.commitments) {
+                UniValue cobj(UniValue::VOBJ);
+                cobj.pushKV("height", c.height);
+                cobj.pushKV("tx_pos", static_cast<int64_t>(c.tx_pos));
+                cobj.pushKV("vout_pos", static_cast<int64_t>(c.vout_pos));
+                cobj.pushKV("sdp", HexStr(c.sdp));
+                cobj.pushKV("maturity_height", int64_t{c.height} + cp.nRescueRevealDelay);
+                const auto exp = rescue::CommitmentExpiryHeight(c.height, cp);
+                if (exp) {
+                    cobj.pushKV("expiry_height", *exp);
+                }
+                cobj.pushKV("expired", rescue::IsCommitmentExpired(c.height, next_height, cp));
+                list.push_back(std::move(cobj));
+            }
+            res.pushKV("commitments", std::move(list));
+            return res;
+        },
+    };
+}
 
 RPCHelpMan getdeploymentinfo()
 {
@@ -3072,6 +3208,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &getchaintips},
         {"blockchain", &getdifficulty},
         {"blockchain", &getdeploymentinfo},
+        {"blockchain", &getrescuecommitment},
         {"blockchain", &gettxout},
         {"blockchain", &gettxoutsetinfo},
         {"blockchain", &pruneblockchain},

@@ -15,6 +15,8 @@ Generates deterministic vectors for:
   - BIP32 master/hardened key derivation check (type 0x02 / 0x03)
 """
 
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json
