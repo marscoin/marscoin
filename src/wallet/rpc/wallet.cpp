@@ -5,6 +5,7 @@
 
 #include <config/bitcoin-config.h> // IWYU pragma: keep
 
+#include <consensus/validation.h>
 #include <core_io.h>
 #include <crypto/pq_sphincs.h>
 #include <crypto/sha256.h>

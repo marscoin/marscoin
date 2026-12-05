@@ -3365,7 +3365,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         const Consensus::Params& cp = m_chainman.GetConsensus();
         const int next_h = pindexNew->nHeight + 1;
         if (cp.nBreakGlassHeight > 0 && next_h == cp.nBreakGlassHeight) {
-            LOCK(m_mempool->cs);
+            AssertLockHeld(m_mempool->cs);
             CCoinsViewMemPool view_mempool(&CoinsTip(), *m_mempool);
             std::vector<CTransactionRef> to_remove;
             auto lookup_aid = [this](const uint256& aid) -> std::optional<rescue::RescueAidState> {
