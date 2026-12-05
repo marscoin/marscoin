@@ -235,19 +235,23 @@ BOOST_FIXTURE_TEST_CASE(wallet_pq_key_encryption, TestingSetup)
     const uint256 program_b{uint256S("02")};
     const uint256 program_c{uint256S("03")};
 
+    const uint8_t param_id = static_cast<uint8_t>(pq::sphincs::ParameterSet::SLH_DSA_SHA2_128S);
     std::shared_ptr<CWallet> wallet(new CWallet(m_node.chain.get(), "", CreateMockableWalletDatabase()));
     {
         LOCK(wallet->cs_wallet);
         wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
         wallet->SetupDescriptorScriptPubKeyMans();
 
+        // Retired parameter set 0x00 is rejected (WO-008 / D-04)
+        BOOST_CHECK(!wallet->AddPQKey(program_c, 0x00, pubkey, privkey));
+
         // A secret key that does not end with its public key is rejected
         std::vector<unsigned char> mismatched{privkey};
         mismatched.back() ^= 1;
-        BOOST_CHECK(!wallet->AddPQKey(program_c, 0, pubkey, mismatched));
+        BOOST_CHECK(!wallet->AddPQKey(program_c, param_id, pubkey, mismatched));
 
         // An unencrypted wallet stores the key in a plaintext record
-        BOOST_CHECK(wallet->AddPQKey(program_a, 0, pubkey, privkey));
+        BOOST_CHECK(wallet->AddPQKey(program_a, param_id, pubkey, privkey));
     }
     BOOST_CHECK(HasAnyRecordOfType(wallet->GetDatabase(), DBKeys::PQKEY));
     BOOST_CHECK(AnyRecordContains(*wallet, secret_part));
@@ -265,7 +269,7 @@ BOOST_FIXTURE_TEST_CASE(wallet_pq_key_encryption, TestingSetup)
     BOOST_CHECK(!wallet->GetPQKey(program_a, key));
     {
         LOCK(wallet->cs_wallet);
-        BOOST_CHECK(!wallet->AddPQKey(program_b, 0, pubkey, privkey));
+        BOOST_CHECK(!wallet->AddPQKey(program_b, param_id, pubkey, privkey));
     }
 
     // Unlocked: the key decrypts to the original
@@ -276,7 +280,7 @@ BOOST_FIXTURE_TEST_CASE(wallet_pq_key_encryption, TestingSetup)
     {
         // Keys added while unlocked are stored encrypted
         LOCK(wallet->cs_wallet);
-        BOOST_CHECK(wallet->AddPQKey(program_b, 0, pubkey, privkey));
+        BOOST_CHECK(wallet->AddPQKey(program_b, param_id, pubkey, privkey));
     }
     BOOST_CHECK(!HasAnyRecordOfType(wallet->GetDatabase(), DBKeys::PQKEY));
     BOOST_CHECK(!AnyRecordContains(*wallet, secret_part));
@@ -286,7 +290,7 @@ BOOST_FIXTURE_TEST_CASE(wallet_pq_key_encryption, TestingSetup)
     // earlier build) loads, and the key is encrypted on the next unlock
     {
         WalletBatch batch(wallet->GetDatabase());
-        BOOST_CHECK(batch.WritePQKey(program_c, 0, pubkey, privkey));
+        BOOST_CHECK(batch.WritePQKey(program_c, param_id, pubkey, privkey));
     }
     const MockableData records{GetMockableDatabase(*wallet).m_records};
     std::shared_ptr<CWallet> reloaded(new CWallet(m_node.chain.get(), "", CreateMockableWalletDatabase(records)));

@@ -610,8 +610,9 @@ BOOST_AUTO_TEST_CASE(rescue_mrr_chunking_and_standardness_policy)
     BOOST_CHECK_EQUAL(reason, "multi-op-return");
     BOOST_CHECK_MESSAGE(IsStandardTx(CTransaction{agg_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true), reason);
 
-    // Under-burned MRC outputs are NOT exempted from multi-op-return
+    // Under-burned MRC outputs are NOT exempted from multi-op-return (2 under-burned -> nDataOut == 2)
     agg_tx.vout[0].nValue = rescue::DEFAULT_COMMIT_BURN - 1;
+    agg_tx.vout[1].nValue = rescue::DEFAULT_COMMIT_BURN - 1;
     BOOST_CHECK(!IsStandardTx(CTransaction{agg_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true));
     BOOST_CHECK_EQUAL(reason, "multi-op-return");
 
