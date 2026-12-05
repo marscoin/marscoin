@@ -98,8 +98,8 @@ static std::optional<int64_t> MaxP2WPQHInputWeight(const CScript& script_pubkey)
     // length prefix. The payload is [param id][signature] plus an optional
     // hash type byte, which is counted here so the estimate is a maximum.
     const int64_t non_witness = 41;
-    const size_t payload = 1 + pq::sphincs::SPHINCS_SIGNATURE_SIZE_SHA2_128S + 1;
-    const size_t pubkey = pq::sphincs::SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S;
+    const size_t payload = 1 + pq::sphincs::MaxSignatureSize() + 1;
+    const size_t pubkey = pq::sphincs::MaxPublicKeySize();
     const int64_t witness = GetSizeOfCompactSize(3) +
                             GetSizeOfCompactSize(payload) + payload +
                             GetSizeOfCompactSize(1) + 1 +

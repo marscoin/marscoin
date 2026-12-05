@@ -19,7 +19,15 @@ A P2WPQH input's witness has exactly three items:
 ```
 
 The scriptPubKey is `OP_2 <32-byte program>`, where
-`program = SHA256(parameter set id || public key)`.
+`program = SHA256(parameter set id || public key)` (untagged, native witness
+only). Parameter-set sizes are defined in a single lookup table
+(`pq::sphincs::SUPPORTED_PARAM_SETS`, reserved exclusively for hash-based
+schemes; ID `0x00` is retired).
+
+Following BIP341 (Taproot), P2SH-wrapped witness v2 (`P2SH(OP_2 <32B>)`) is
+**not** a P2WPQH output: wallets never create it, mempool policy rejects spends
+as non-standard (`SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`), and
+consensus leaves it as an unknown upgradable witness program.
 
 There is no annex: a P2WPQH witness always has exactly three items.
 

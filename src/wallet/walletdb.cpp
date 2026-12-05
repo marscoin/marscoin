@@ -358,11 +358,18 @@ bool WalletBatch::ReadPQKey(const uint256& program, uint8_t& param_set_id,
     }
     if (raw_value.size() < 2) return false;
     param_set_id = raw_value[0];
-    // Expected: 1 + pubkey_size + privkey_size
-    // For SLH-DSA-SHA2-128s: 1 + 32 + 64 = 97
-    size_t pk_end = 1 + 32; // SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S
-    size_t sk_end = pk_end + 64; // SPHINCS_SECRET_KEY_SIZE_SHA2_128S
-    if (raw_value.size() != sk_end) return false;
+    const auto* info = pq::sphincs::GetParamSetInfo(param_set_id);
+    if (info == nullptr) {
+        memory_cleanse(raw_value.data(), raw_value.size());
+        return false;
+    }
+    // Expected: 1 + public_key_size + secret_key_size
+    const size_t pk_end = 1 + info->public_key_size;
+    const size_t sk_end = pk_end + info->secret_key_size;
+    if (raw_value.size() != sk_end) {
+        memory_cleanse(raw_value.data(), raw_value.size());
+        return false;
+    }
     pubkey.assign(raw_value.begin() + 1, raw_value.begin() + pk_end);
     privkey.assign(raw_value.begin() + pk_end, raw_value.end());
     memory_cleanse(raw_value.data(), raw_value.size());
@@ -393,10 +400,13 @@ bool WalletBatch::ReadCryptedPQKey(const uint256& program, uint8_t& param_set_id
     if (!m_batch->Read(std::make_pair(DBKeys::CRYPTED_PQKEY, program), raw_value)) {
         return false;
     }
-    // Layout: param_set_id (1) || pubkey (32) || crypted secret (remaining bytes)
-    const size_t pk_end = 1 + pq::sphincs::SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S;
-    if (raw_value.size() <= pk_end) return false;
+    if (raw_value.empty()) return false;
     param_set_id = raw_value[0];
+    const auto* info = pq::sphincs::GetParamSetInfo(param_set_id);
+    if (info == nullptr) return false;
+    // Layout: param_set_id (1) || pubkey (public_key_size) || crypted secret (remaining bytes)
+    const size_t pk_end = 1 + info->public_key_size;
+    if (raw_value.size() <= pk_end) return false;
     pubkey.assign(raw_value.begin() + 1, raw_value.begin() + pk_end);
     crypted_secret.assign(raw_value.begin() + pk_end, raw_value.end());
     return true;

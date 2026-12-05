@@ -33,13 +33,14 @@ bool GenerateKeypairFromSeeds(const ParameterSet parameter_set, const Span<const
     public_key.clear();
     private_key.clear();
 
+    const ParamSetInfo* info = GetParamSetInfo(parameter_set);
     const slh_param_t* params = Params(parameter_set);
-    if (params == nullptr) {
+    if (info == nullptr || params == nullptr) {
         error = "Unsupported SPHINCS+ parameter set";
         return false;
     }
-    if (sk_seed.size() != SPHINCS_SEED_SIZE_SHA2_128S || sk_prf.size() != SPHINCS_SEED_SIZE_SHA2_128S ||
-        pk_seed.size() != SPHINCS_SEED_SIZE_SHA2_128S) {
+    if (sk_seed.size() != info->seed_size || sk_prf.size() != info->seed_size ||
+        pk_seed.size() != info->seed_size) {
         error = "Invalid SLH-DSA seed length";
         return false;
     }
@@ -67,8 +68,9 @@ bool SignMessageWithRandomness(const ParameterSet parameter_set, const Span<cons
         return false;
     }
 
+    const ParamSetInfo* info = GetParamSetInfo(parameter_set);
     const slh_param_t* params = Params(parameter_set);
-    if (params == nullptr) {
+    if (info == nullptr || params == nullptr) {
         error = "Unsupported SPHINCS+ parameter set";
         return false;
     }
@@ -76,7 +78,7 @@ bool SignMessageWithRandomness(const ParameterSet parameter_set, const Span<cons
         error = "Invalid SPHINCS+ private key length";
         return false;
     }
-    if (!additional_randomness.empty() && additional_randomness.size() != SPHINCS_SEED_SIZE_SHA2_128S) {
+    if (!additional_randomness.empty() && additional_randomness.size() != info->seed_size) {
         error = "Invalid SLH-DSA signing randomness length";
         return false;
     }

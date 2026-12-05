@@ -7,6 +7,7 @@
 
 #include <span.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -17,6 +18,10 @@ namespace pq::sphincs {
 /**
  * Signature parameter sets, identified by the byte committed into the P2WPQH
  * program (SHA256(id || pubkey)).
+ *
+ * Policy (MQ-14 / D-04): all parameter-set IDs are reserved exclusively for
+ * hash-based signature schemes (no lattice, code, isogeny, or elliptic-curve
+ * schemes).
  *
  * 0x00 was round-3 SPHINCS+-SHA2-128s-simple and is retired: it is no longer
  * supported and is rejected like any unknown id.
@@ -32,43 +37,109 @@ static constexpr size_t SPHINCS_SECRET_KEY_SIZE_SHA2_128S = 64;
 //! Security parameter n: the size of each key-generation seed and of the signing randomness.
 static constexpr size_t SPHINCS_SEED_SIZE_SHA2_128S = 16;
 
+/** Per-parameter-set size and metadata entry (single source of truth). */
+struct ParamSetInfo {
+    ParameterSet id;
+    const char* name;
+    size_t public_key_size;
+    size_t secret_key_size;
+    size_t signature_size;
+    //! Security parameter n: size of SK.seed, SK.prf, PK.seed, and opt_rand.
+    size_t seed_size;
+};
+
+/**
+ * Supported hash-based parameter sets. Adding a new FIPS 205 (or future
+ * hash-based) parameter set requires adding a row here, mapping its backend
+ * parameters in pq_sphincs.cpp, and adding known-answer tests.
+ */
+inline constexpr std::array<ParamSetInfo, 1> SUPPORTED_PARAM_SETS{{
+    {
+        ParameterSet::SLH_DSA_SHA2_128S,
+        "SLH-DSA-SHA2-128s",
+        SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S,
+        SPHINCS_SECRET_KEY_SIZE_SHA2_128S,
+        SPHINCS_SIGNATURE_SIZE_SHA2_128S,
+        SPHINCS_SEED_SIZE_SHA2_128S,
+    },
+}};
+
 /**
  * FIPS 205 context string for every P2WPQH signature. It domain-separates these
  * signatures from any other use of the same keys.
  */
 static constexpr std::string_view P2WPQH_SIGNING_CONTEXT{"marscoin-p2wpqh-v1"};
 
-inline constexpr bool IsSupportedParameterSet(const uint8_t value)
+inline constexpr const ParamSetInfo* GetParamSetInfo(const uint8_t value) noexcept
 {
-    return value == static_cast<uint8_t>(ParameterSet::SLH_DSA_SHA2_128S);
+    for (const auto& entry : SUPPORTED_PARAM_SETS) {
+        if (static_cast<uint8_t>(entry.id) == value) {
+            return &entry;
+        }
+    }
+    return nullptr;
 }
 
-inline constexpr size_t SignatureSize(const ParameterSet parameter_set)
+inline constexpr const ParamSetInfo* GetParamSetInfo(const ParameterSet parameter_set) noexcept
 {
-    switch (parameter_set) {
-    case ParameterSet::SLH_DSA_SHA2_128S:
-        return SPHINCS_SIGNATURE_SIZE_SHA2_128S;
-    }
-    return 0;
+    return GetParamSetInfo(static_cast<uint8_t>(parameter_set));
+}
+
+static_assert(GetParamSetInfo(static_cast<uint8_t>(0x00)) == nullptr, "Retired round-3 ID 0x00 must not be supported");
+static_assert(GetParamSetInfo(ParameterSet::SLH_DSA_SHA2_128S) != nullptr, "SLH-DSA-SHA2-128s must be registered");
+
+inline constexpr bool IsSupportedParameterSet(const uint8_t value) noexcept
+{
+    return GetParamSetInfo(value) != nullptr;
+}
+
+inline constexpr size_t PublicKeySize(const ParameterSet parameter_set) noexcept
+{
+    const auto* info = GetParamSetInfo(parameter_set);
+    return info ? info->public_key_size : 0;
+}
+
+inline constexpr size_t SecretKeySize(const ParameterSet parameter_set) noexcept
+{
+    const auto* info = GetParamSetInfo(parameter_set);
+    return info ? info->secret_key_size : 0;
+}
+
+inline constexpr size_t SignatureSize(const ParameterSet parameter_set) noexcept
+{
+    const auto* info = GetParamSetInfo(parameter_set);
+    return info ? info->signature_size : 0;
 }
 
 //! Security parameter n of a parameter set: the size of each key-generation seed.
-inline constexpr size_t SeedSize(const ParameterSet parameter_set)
+inline constexpr size_t SeedSize(const ParameterSet parameter_set) noexcept
 {
-    switch (parameter_set) {
-    case ParameterSet::SLH_DSA_SHA2_128S:
-        return SPHINCS_SEED_SIZE_SHA2_128S;
-    }
-    return 0;
+    const auto* info = GetParamSetInfo(parameter_set);
+    return info ? info->seed_size : 0;
 }
 
-inline const char* ParameterSetName(const ParameterSet parameter_set)
+inline constexpr size_t MaxPublicKeySize() noexcept
 {
-    switch (parameter_set) {
-    case ParameterSet::SLH_DSA_SHA2_128S:
-        return "SLH-DSA-SHA2-128s";
+    size_t max_sz{0};
+    for (const auto& entry : SUPPORTED_PARAM_SETS) {
+        if (entry.public_key_size > max_sz) max_sz = entry.public_key_size;
     }
-    return "unknown";
+    return max_sz;
+}
+
+inline constexpr size_t MaxSignatureSize() noexcept
+{
+    size_t max_sz{0};
+    for (const auto& entry : SUPPORTED_PARAM_SETS) {
+        if (entry.signature_size > max_sz) max_sz = entry.signature_size;
+    }
+    return max_sz;
+}
+
+inline const char* ParameterSetName(const ParameterSet parameter_set) noexcept
+{
+    const auto* info = GetParamSetInfo(parameter_set);
+    return info ? info->name : "unknown";
 }
 
 /**

@@ -3801,11 +3801,13 @@ bool CWallet::IsPQActive() const
 }
 
 namespace {
-//! A SPHINCS+/SLH-DSA secret key ends with its public key (PK.seed || PK.root).
-bool PQSecretMatchesPubKey(Span<const unsigned char> secret, const std::vector<unsigned char>& pubkey)
+//! A FIPS 205 SLH-DSA secret key ends with its public key (PK.seed || PK.root).
+bool PQSecretMatchesPubKey(uint8_t param_set_id, Span<const unsigned char> secret, const std::vector<unsigned char>& pubkey)
 {
-    return secret.size() == pq::sphincs::SPHINCS_SECRET_KEY_SIZE_SHA2_128S &&
-           pubkey.size() == pq::sphincs::SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S &&
+    const auto* info = pq::sphincs::GetParamSetInfo(param_set_id);
+    return info != nullptr &&
+           secret.size() == info->secret_key_size &&
+           pubkey.size() == info->public_key_size &&
            std::equal(pubkey.begin(), pubkey.end(), secret.end() - pubkey.size());
 }
 
@@ -3824,7 +3826,7 @@ bool CWallet::AddPQKey(const uint256& program, uint8_t param_set_id,
                        const std::vector<unsigned char>& privkey)
 {
     AssertLockHeld(cs_wallet);
-    if (!PQSecretMatchesPubKey(privkey, pubkey)) return false;
+    if (!PQSecretMatchesPubKey(param_set_id, privkey, pubkey)) return false;
     WalletBatch batch(GetDatabase());
     if (!IsCrypted()) {
         return batch.WritePQKey(program, param_set_id, pubkey, privkey);
@@ -3850,7 +3852,7 @@ bool CWallet::GetPQKey(const uint256& program, PQKeyData& key) const
         if (vMasterKey.empty()) return false;
         CKeyingMaterial secret;
         if (!DecryptSecret(vMasterKey, crypted, program, secret)) return false;
-        if (!PQSecretMatchesPubKey(secret, key.pubkey)) return false;
+        if (!PQSecretMatchesPubKey(key.param_set_id, secret, key.pubkey)) return false;
         key.privkey.assign(secret.begin(), secret.end());
         return true;
     }

@@ -2167,7 +2167,7 @@ public:
         // <payload> <parameter set id> <public key>, where the payload is
         // [id][signature] plus an optional hash type byte.
         const int64_t payload{1 + static_cast<int64_t>(pq::sphincs::SignatureSize(PARAMETER_SET)) + 1};
-        const int64_t pubkey{static_cast<int64_t>(pq::sphincs::SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S)};
+        const int64_t pubkey{static_cast<int64_t>(pq::sphincs::PublicKeySize(PARAMETER_SET))};
         return GetSizeOfCompactSize(payload) + payload + GetSizeOfCompactSize(1) + 1 + GetSizeOfCompactSize(pubkey) + pubkey;
     }
 

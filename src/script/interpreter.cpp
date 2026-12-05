@@ -2057,7 +2057,10 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             return set_success(serror);
         }
     } else if (witversion == 2 && program.size() == WITNESS_V2_PQ_PROGRAM_SIZE && !is_p2sh) {
-        // Post-quantum witness v2 (P2WPQH): SLH-DSA signature verification
+        // Post-quantum witness v2 (P2WPQH): native only (BIP341-style).
+        // P2SH-wrapped v2 (is_p2sh == true) intentionally falls through to the
+        // unknown-witness rule below (discouraged as non-standard in mempool;
+        // wallets never emit it). See MQ-14 / doc/quantum-p2wpqh-sighash-v1.md.
         if (!(flags & SCRIPT_VERIFY_WITNESS_V2)) return set_success(serror);
 
         // Witness stack: <signature_payload> <parameter_set_id> <public_key>
@@ -2069,13 +2072,15 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         const valtype& param_set_raw = witness.stack[1];
         const valtype& pubkey = witness.stack[2];
 
-        // Validate parameter set (must be exactly 1 byte)
-        if (param_set_raw.size() != 1 || !pq::sphincs::IsSupportedParameterSet(param_set_raw[0])) {
+        // Validate parameter set (1 byte) via table lookup (MQ-14)
+        const pq::sphincs::ParamSetInfo* param_info =
+            param_set_raw.size() == 1 ? pq::sphincs::GetParamSetInfo(param_set_raw[0]) : nullptr;
+        if (param_info == nullptr) {
             return set_error(serror, SCRIPT_ERR_PQ_UNSUPPORTED_PARAM_SET);
         }
 
-        // Validate public key length
-        if (pubkey.size() != pq::sphincs::SPHINCS_PUBLIC_KEY_SIZE_SHA2_128S) {
+        // Validate public key length against the selected parameter set
+        if (pubkey.size() != param_info->public_key_size) {
             return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_SIZE);
         }
 

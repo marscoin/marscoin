@@ -7,13 +7,14 @@
 #include <random.h>
 #include <support/cleanse.h>
 
-#include <array>
+#include <vector>
 
 namespace pq::sphincs {
 
 bool GenerateKeypair(const ParameterSet parameter_set, std::vector<unsigned char>& public_key, std::vector<unsigned char>& private_key, std::string& error)
 {
-    if (!IsSupportedParameterSet(static_cast<uint8_t>(parameter_set))) {
+    const ParamSetInfo* info = GetParamSetInfo(parameter_set);
+    if (info == nullptr) {
         public_key.clear();
         private_key.clear();
         error = "Unsupported SPHINCS+ parameter set";
@@ -21,7 +22,9 @@ bool GenerateKeypair(const ParameterSet parameter_set, std::vector<unsigned char
     }
 
     // FIPS 205 slh_keygen (Algorithm 21) draws SK.seed, SK.prf and PK.seed.
-    std::array<unsigned char, SPHINCS_SEED_SIZE_SHA2_128S> sk_seed, sk_prf, pk_seed;
+    std::vector<unsigned char> sk_seed(info->seed_size);
+    std::vector<unsigned char> sk_prf(info->seed_size);
+    std::vector<unsigned char> pk_seed(info->seed_size);
     GetStrongRandBytes(sk_seed);
     GetStrongRandBytes(sk_prf);
     GetStrongRandBytes(pk_seed);
@@ -33,9 +36,16 @@ bool GenerateKeypair(const ParameterSet parameter_set, std::vector<unsigned char
 
 bool SignMessage(const ParameterSet parameter_set, const Span<const unsigned char> private_key, const Span<const unsigned char> message, std::vector<unsigned char>& payload_out, std::string& error)
 {
+    const ParamSetInfo* info = GetParamSetInfo(parameter_set);
+    if (info == nullptr) {
+        payload_out.clear();
+        error = "Unsupported SPHINCS+ parameter set";
+        return false;
+    }
+
     // Hedged signing: fresh opt_rand protects against fault and side-channel
     // attacks on the deterministic variant.
-    std::array<unsigned char, SPHINCS_SEED_SIZE_SHA2_128S> additional_randomness;
+    std::vector<unsigned char> additional_randomness(info->seed_size);
     GetStrongRandBytes(additional_randomness);
     const bool ok = SignMessageWithRandomness(parameter_set, private_key, message, additional_randomness, payload_out, error);
     memory_cleanse(additional_randomness.data(), additional_randomness.size());
