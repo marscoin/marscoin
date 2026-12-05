@@ -2100,29 +2100,35 @@ bool Chainstate::SyncRescueDB()
             return false;
         }
         rescue::RescueBlockDelta delta;
-        if (consensus.IsBreakGlassActive(h)) {
+        if (consensus.IsBreakGlassActive(h) && block.vtx.size() > 1) {
+            CBlockUndo blockundo;
+            if (!m_blockman.UndoReadFromDisk(blockundo, *pindex) ||
+                blockundo.vtxundo.size() + 1 != block.vtx.size()) {
+                LogPrintf("ERROR: SyncRescueDB(): failed to read undo data for block %d (%s)\n",
+                          h, pindex->GetBlockHash().GetHex());
+                return false;
+            }
+            size_t derivation_steps = 0;
+            auto lookup_aid = [this](const uint256& aid) -> std::optional<rescue::RescueAidState> {
+                return m_rescue_db->ReadAidState(aid);
+            };
             for (size_t i = 1; i < block.vtx.size(); ++i) {
                 const CTransaction& tx = *block.vtx[i];
-                for (const CTxOut& out : tx.vout) {
-                    if (out.nValue != 0 || !rescue::IsRevealScript(out.scriptPubKey)) continue;
-                    std::vector<unsigned char> payload;
-                    std::vector<rescue::RescueClaim> claims;
-                    std::string err;
-                    if (!rescue::ExtractRevealPayload(out.scriptPubKey, payload) ||
-                        !rescue::DecodeRevealPayload(payload, claims, err)) {
-                        continue;
-                    }
-                    for (const auto& cl : claims) {
-                        const uint256 aid = rescue::ComputeAid(cl.type, cl.secret);
-                        if (delta.newly_consumed.count(aid)) continue;
-                        auto st = m_rescue_db->ReadAidState(aid);
-                        if (!st || st->consumed) continue;
-                        size_t active_idx = 0;
-                        if (rescue::FindActiveCommitment(*st, h, consensus, &active_idx)) {
-                            delta.newly_consumed.emplace(aid, static_cast<uint32_t>(active_idx));
-                        }
-                    }
-                    break;
+                const CTxUndo& txundo = blockundo.vtxundo[i - 1];
+                if (txundo.vprevout.size() != tx.vin.size()) {
+                    LogPrintf("ERROR: SyncRescueDB(): undo/input mismatch in block %d tx %zu\n", h, i);
+                    return false;
+                }
+                auto get_prevout = [&](size_t idx) -> const CTxOut& {
+                    return txundo.vprevout[idx].out;
+                };
+                std::string bg_reason, bg_dbg;
+                if (!rescue::ValidateBreakGlassTx(tx, get_prevout, h, consensus, lookup_aid,
+                                                  &delta.newly_consumed, derivation_steps,
+                                                  bg_reason, bg_dbg)) {
+                    LogPrintf("ERROR: SyncRescueDB(): break-glass replay failed at height %d tx %s: %s (%s)\n",
+                              h, tx.GetHash().ToString(), bg_reason, bg_dbg);
+                    return false;
                 }
             }
         }
@@ -2483,13 +2489,6 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
         }
     }
 
-    // Revert Emergency Rescue commitment index mutations for this block (WO-013 / MQ-36).
-    if (m_rescue_db && m_chainman.GetConsensus().IsRescueActive(pindex->nHeight)) {
-        if (!m_rescue_db->RevertBlock(pindex->GetBlockHash(), pindex->pprev->GetBlockHash())) {
-            fClean = false;
-        }
-    }
-
     // move best block pointer to prevout block
     view.SetBestBlock(pindex->pprev->GetBlockHash());
 
@@ -2574,7 +2573,8 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck)
+                               CCoinsViewCache& view, bool fJustCheck,
+                               rescue::RescueBlockDelta* rescue_delta_out)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
@@ -2718,7 +2718,6 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     std::vector<PrecomputedTransactionData> txsdata(block.vtx.size());
 
     const Consensus::Params& consensus_params = m_chainman.GetConsensus();
-    const bool rescue_active = consensus_params.IsRescueActive(pindex->nHeight);
     const bool breakglass_active = consensus_params.IsBreakGlassActive(pindex->nHeight);
     rescue::RescueBlockDelta rescue_delta;
     size_t rescue_derivation_steps = 0;
@@ -2858,13 +2857,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         return false;
     }
 
-    // Index canonical MRC v1 rescue commitments and record first-time MRR AID consumptions
-    // atomically with undo data (WO-013 / MQ-36). Never reached when fJustCheck == true.
-    if (rescue_active && m_rescue_db) {
+    if (rescue_delta_out && consensus_params.IsRescueActive(pindex->nHeight)) {
         rescue::CollectBlockCommitments(block.vtx, pindex->nHeight, consensus_params.nRescueCommitBurn, rescue_delta);
-        if (!m_rescue_db->ApplyBlock(block_hash, pindex->nHeight, rescue_delta)) {
-            return FatalError(m_chainman.GetNotifications(), state, _("Failed to write emergency rescue index."));
-        }
+        *rescue_delta_out = std::move(rescue_delta);
     }
 
     const auto time_5{SteadyClock::now()};
@@ -3206,6 +3201,13 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         }
         bool flushed = view.Flush();
         assert(flushed);
+        // Revert Emergency Rescue commitment index ONLY on real tip disconnects
+        // (not inside read-only VerifyDB temporary-cache checks).
+        if (m_rescue_db && m_chainman.GetConsensus().IsRescueActive(pindexDelete->nHeight)) {
+            if (!m_rescue_db->RevertBlock(pindexDelete->GetBlockHash(), pindexDelete->pprev->GetBlockHash())) {
+                return FatalError(m_chainman.GetNotifications(), state, _("Failed to revert emergency rescue index."));
+            }
+        }
     }
     LogPrint(BCLog::BENCH, "- Disconnect block: %.2fms\n",
              Ticks<MillisecondsDouble>(SteadyClock::now() - time_start));
@@ -3320,7 +3322,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
              Ticks<MillisecondsDouble>(time_2 - time_1));
     {
         CCoinsViewCache view(&CoinsTip());
-        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view);
+        rescue::RescueBlockDelta rdelta;
+        const Consensus::Params& rescue_cp = m_chainman.GetConsensus();
+        const bool update_rescue_db = m_rescue_db && rescue_cp.IsRescueActive(pindexNew->nHeight);
+        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, /*fJustCheck=*/false,
+                               update_rescue_db ? &rdelta : nullptr);
         if (m_chainman.m_options.signals) {
             m_chainman.m_options.signals->BlockChecked(blockConnecting, state);
         }
@@ -3339,6 +3345,14 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
         bool flushed = view.Flush();
         assert(flushed);
+        // Persist Emergency Rescue commitment index ONLY on real tip connects
+        // (isolated from TestBlockValidity and read-only VerifyDB checks),
+        // applying the exact validated delta produced by ConnectBlock().
+        if (update_rescue_db) {
+            if (!m_rescue_db->ApplyBlock(pindexNew->GetBlockHash(), pindexNew->nHeight, rdelta)) {
+                return FatalError(m_chainman.GetNotifications(), state, _("Failed to write emergency rescue index."));
+            }
+        }
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;

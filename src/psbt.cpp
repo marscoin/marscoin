@@ -207,8 +207,8 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
             sigdata.pq_pubkeys.emplace(std::move(keydata), prop.value);
         } else if (prop.subtype == PSBT_MARSPQ_IN_PARTIAL_SIG && keydata.size() >= 2 &&
                    prop.value.size() >= 2 && prop.value[0] == keydata[0]) {
-            std::vector<unsigned char> sig_payload(prop.value.begin() + 1, prop.value.end());
-            sigdata.pq_partial_sigs.emplace(std::move(keydata), std::move(sig_payload));
+            // sig_payload already carries canonical [param_set_id][sig][optional sighash]
+            sigdata.pq_partial_sigs.emplace(std::move(keydata), prop.value);
         } else if (prop.subtype == PSBT_MARSPQ_IN_MULTISIG_DESC && keydata.empty() && !prop.value.empty()) {
             sigdata.pq_multisig_desc = prop.value;
         }
@@ -273,12 +273,9 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
         m_proprietary.insert(MakeMarsPQProprietary(PSBT_MARSPQ_IN_PUBKEY, id_pk, origin));
     }
     for (const auto& [id_pk, sig_payload] : sigdata.pq_partial_sigs) {
-        if (id_pk.size() < 2 || sig_payload.empty()) continue;
-        std::vector<unsigned char> val;
-        val.reserve(1 + sig_payload.size());
-        val.push_back(id_pk[0]);
-        val.insert(val.end(), sig_payload.begin(), sig_payload.end());
-        auto prop = MakeMarsPQProprietary(PSBT_MARSPQ_IN_PARTIAL_SIG, id_pk, std::move(val));
+        if (id_pk.size() < 2 || sig_payload.size() < 2 || sig_payload[0] != id_pk[0]) continue;
+        // sig_payload already encodes canonical [param_set_id][sig][optional sighash]
+        auto prop = MakeMarsPQProprietary(PSBT_MARSPQ_IN_PARTIAL_SIG, id_pk, sig_payload);
         m_proprietary.erase(prop);
         m_proprietary.insert(std::move(prop));
     }
