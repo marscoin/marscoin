@@ -2403,8 +2403,8 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
-    // Enable post-quantum witness v2 verification once PQ is active
-    // (currently the same activation gate as adaptive block weight)
+    // Enable post-quantum witness v2 (P2WPQH) consensus verification once
+    // nPQWitnessActivationHeight is reached (independent of ABWL, MQ-12).
     if (consensusparams.IsPQWitnessActive(block_index.nHeight)) {
         flags |= SCRIPT_VERIFY_WITNESS_V2;
     }
