@@ -4175,7 +4175,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
         unsigned int nBitsNext = GetNextWorkRequired(pindexPrev, &block, consensusParams);
         double n1 = ConvertBitsToDouble(block.nBits);
         double n2 = ConvertBitsToDouble(nBitsNext);
-        if (abs(n1-n2) > n1*0.5) {
+        if (std::fabs(n1 - n2) > n1 * 0.5) {
             return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", "incorrect proof of work");
         }
     } else {
