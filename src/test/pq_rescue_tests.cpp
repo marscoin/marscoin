@@ -8,6 +8,7 @@
 #include <hash.h>
 #include <key.h>
 #include <node/rescue_db.h>
+#include <policy/feerate.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
@@ -55,7 +56,7 @@ CMutableTransaction TxFromVector(const UniValue& obj)
         const auto& inp = obj["inputs"][i];
         const auto txid = uint256::FromHex(inp["txid_display"].get_str());
         BOOST_REQUIRE(txid.has_value());
-        mtx.vin.emplace_back(COutPoint{*txid, inp["vout"].getInt<uint32_t>()}, CScript{}, inp["sequence"].getInt<uint32_t>());
+        mtx.vin.emplace_back(COutPoint{Txid::FromUint256(*txid), inp["vout"].getInt<uint32_t>()}, CScript{}, inp["sequence"].getInt<uint32_t>());
     }
     for (size_t i = 0; i < obj["outputs"].size(); ++i) {
         const auto& out = obj["outputs"][i];
