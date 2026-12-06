@@ -113,14 +113,14 @@ flowchart TD
 | **WO-014** | ✅ | MQ-36/37/38 | Implement Rescue reveals (`0x01/02/03`) & break-glass (`H_bg=0`) | 1B · Rescue | `marscoin` | WO-013 | `H_r` |
 | **WO-015** | ✅ | MQ-38 | Rescue wallet RPCs, runbook, stateless aggregator & staging dry run | 1B · Rescue | `marscoin` | WO-014 | `H_r` |
 | **WO-016** | ✅ | MQ-24a | Force P2WPQH change whenever any spent input is PQ | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
-| **WO-017** | 🟡 | MQ-24b | `getquantummigrationstatus` + `migratetopq` RPCs done; Qt dialog pending | 1C · Wallet | `marscoin` | WO-016 | `H_pq` |
+| **WO-017** | 🟡 | MQ-24b | RPCs (`26s` pass) + Qt banner & dialog implemented; Qt5 CI link verify pending | 1C · Wallet | `marscoin` | WO-016 | `H_pq` |
 | **WO-018** | ✅ | MQ-11/24 | Add `MARSPQ` PSBT signing (single-sig + 3-of-5 `P2WPQMS` ready) | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
 | **WO-019** | ✅ | MQ-23 | Descriptor-only new PQ keys, RAM cache, keypool cap & benchmark | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
 | **WO-020** | ✅ | MQ-25 | Script/unit tests, RandomX fault-injection test & ASan/UBSan fuzzers | 1D · Verify | `marscoin` | WO-008, WO-009, WO-014 | `H_pq` |
-| **WO-021** | 🟡 | MQ-26 | All dedicated PQ/Rescue tests + 11 inherited tests green; 4 Bitcoin fixtures left | 1D · Verify | `marscoin` | WO-015, WO-017, WO-018 | `H_pq` |
+| **WO-021** | ✅ | MQ-26 | Dedicated PQ/Rescue + all 16 tracked inherited tests & `feature_block` green | 1D · Verify | `marscoin` | WO-015, WO-017, WO-018 | `H_pq` |
 | **WO-022** | ✅ | MQ-49 | Valid Marscoin Scrypt Signet genesis (`0x1f0fffff`) + Scrypt `grind` | 1D · Verify | `marscoin` | WO-001 | `H_pq` |
-| **WO-023** | 🟡 | MQ-27 | CI gates & `check-slhdsa-vendor.sh` added; remote GitHub Actions run pending | 1D · Verify | `marscoin` | WO-020, WO-021, WO-022 | `H_pq` |
-| **WO-024** | ⬜ | MQ-28 | Full-block 4M PQ stress test & IBD benchmarks (sets ABWL cap) | 1D · Verify | `marscoin` | WO-023 | `H_pq` |
+| **WO-023** | 🟡 | MQ-27 | 6/6 Linux CI + Secret Scan green; `macos-15` + Linux Qt5 job re-run queued | 1D · Verify | `marscoin` | WO-020, WO-021, WO-022 | `H_pq` |
+| **WO-024** | ✅ | MQ-28 | Full-block 4M PQ (`2,940` sigs) & `100k` `RescueDB` benchmark; `32M WU` ABWL rec. | 1D · Verify | `marscoin` | WO-023 | `H_pq` |
 | **WO-025** | ⬜ | MQ-05–09, 30, 57 | Testnet ops hardening + **7-day clean soak** for `H_pq` + `H_r` | 1D · Verify | `marscoin` + ops | WO-023 | `H_pq` |
 | **WO-026** | ⬜ | MQ-29, MQ-33 | Docs refresh + **1–2 wk independent C++/Core spot-audit** | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
 | **WO-027** | ⬜ | MQ-34 | Merge latest `28.x`, set `H_pq = H_r = BIP34Height`, tag `v29.0.0` | 1E · Mainnet | `marscoin` + ops | WO-025, WO-026 | **Pre-Jan 1** |
@@ -751,3 +751,13 @@ flowchart TD
 | MQ-51 | Fix linear ASERT anchor walk (`GetAncestor`) | PRs #84, #85 | Ships in `v28.1.4` |
 | MQ-54/55 | Restore headers presync + fix redownload abort | PRs #91, #92 | Ships in `v28.1.4` |
 | MQ-56 | Separate local mining RandomX cache (fix starvation) | PR #97 | Latency 701 ms → 8 ms |
+
+---
+
+## Future Client & Ecosystem Ideas (Post-`v29.0` Backlog Notes)
+
+Non-blocking items captured during `v29.0` planning for Phase 6 (`v30.0+`) evaluation once Stage 1/2 consensus upgrades ship:
+
+- **Qt6 desktop GUI migration:** Current Marscoin Core (`v28`/`v29.0` autotools base) targets Qt 5 only (`build-aux/m4/bitcoin_qt.m4` has no Qt 6 macros). Upgrading to **Qt 6** brings active upstream security support, cleaner macOS Apple Silicon / HiDPI / dark-mode rendering, and avoids Homebrew's deprecated `qt@5` formula — best done as part of an upstream Bitcoin Core CMake + Qt 6 rebase in `v30.0` rather than a risky hand-port ahead of the pre-Jan 1 soft fork.
+- **Native atomic swaps in `marscoin-qt` (and later `electrum-mars`):** Built-in UI/RPC flow for non-custodial cross-chain swaps (e.g., `MARS ↔ BTC/LTC` hash-based HTLCs; compatible with pure-hash PQ security once `P2WPQSH` / `WO-047` lands). Keep swap protocol logic cleanly separated from consensus (`marscoind` stays lean; optional wallet tab/plugin in `electrum-mars`).
+- **Native civic voting in `marscoin-qt` (and later `electrum-mars`):** Direct desktop wallet integration with `-civicindex=1` (`WO-045`) and asynchronous hash-based STARK anonymous voting (`WO-046`) so Martian Republic citizens can browse active proposals, manage citizenship commitments, and cast offline-capable secret ballots without relying on a centralized web server or interactive CoinShuffle.

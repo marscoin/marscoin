@@ -64,6 +64,44 @@ jobs:
           ./src/marscoind --version
           ./src/marscoin-cli --version
 
+  linux-qt5-gui-build:
+    name: Linux Qt5 GUI Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            automake \
+            libtool \
+            autotools-dev \
+            pkg-config \
+            python3 \
+            libevent-dev \
+            libboost-dev \
+            libsqlite3-dev \
+            libssl-dev \
+            qtbase5-dev \
+            qttools5-dev \
+            qttools5-dev-tools
+
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure --with-gui=qt5 --without-bdb --with-sqlite=yes --disable-tests --disable-bench
+
+      - name: Build
+        run: make -C src -j"$(nproc)" qt/marscoin-qt
+
+      - name: Smoke check
+        run: QT_QPA_PLATFORM=offscreen ./src/qt/marscoin-qt -version
+
   linux-marsqnet-randomx-smoke:
     name: Linux marsqnet RandomX Smoke
     runs-on: ubuntu-24.04
