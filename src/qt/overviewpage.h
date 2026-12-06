@@ -21,7 +21,10 @@ namespace Ui {
 }
 
 QT_BEGIN_NAMESPACE
+class QFrame;
+class QLabel;
 class QModelIndex;
+class QPushButton;
 QT_END_NAMESPACE
 
 /** Overview ("home") page widget */
@@ -40,10 +43,12 @@ public:
 public Q_SLOTS:
     void setBalance(const interfaces::WalletBalances& balances);
     void setPrivacy(bool privacy);
+    void updateQuantumMigrationBanner();
 
 Q_SIGNALS:
     void transactionClicked(const QModelIndex &index);
     void outOfSyncWarningClicked();
+    void quantumMigrationRequested();
 
 protected:
     void changeEvent(QEvent* e) override;
@@ -58,6 +63,11 @@ private:
 
     TxViewDelegate *txdelegate;
     std::unique_ptr<TransactionFilterProxy> filter;
+
+    QFrame* m_pq_banner{nullptr};
+    QLabel* m_pq_banner_label{nullptr};
+    QPushButton* m_pq_banner_button{nullptr};
+    bool m_pq_banner_dismissed{false};
 
 private Q_SLOTS:
     void LimitTransactionRows();

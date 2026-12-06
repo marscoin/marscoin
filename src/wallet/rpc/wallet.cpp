@@ -20,6 +20,7 @@
 #include <wallet/coincontrol.h>
 #include <wallet/context.h>
 #include <wallet/fees.h>
+#include <wallet/quantum_migration.h>
 #include <wallet/receive.h>
 #include <wallet/rpc/wallet.h>
 #include <wallet/rpc/util.h>
@@ -158,60 +159,6 @@ static RPCHelpMan getwalletinfo()
     };
 }
 
-namespace {
-
-enum class UtxoExposure {
-    PQ,
-    LEGACY_EXPOSED,
-    LEGACY_HASHED,
-    OTHER,
-};
-
-std::set<CScript> CollectWalletSpentScripts(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
-{
-    std::set<CScript> spent;
-    for (const auto& [txid, wtx] : wallet.mapWallet) {
-        if (wtx.isAbandoned() || wallet.GetTxDepthInMainChain(wtx) < 0) continue;
-        for (const CTxIn& in : wtx.tx->vin) {
-            const auto prev_it = wallet.mapWallet.find(in.prevout.hash);
-            if (prev_it != wallet.mapWallet.end() && in.prevout.n < prev_it->second.tx->vout.size()) {
-                spent.insert(prev_it->second.tx->vout[in.prevout.n].scriptPubKey);
-            }
-        }
-    }
-    return spent;
-}
-
-UtxoExposure ClassifyUtxoExposure(const CWallet& wallet, const CScript& spk, const std::set<CScript>& spent_scripts) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
-{
-    std::vector<std::vector<unsigned char>> solutions;
-    switch (Solver(spk, solutions)) {
-    case TxoutType::WITNESS_V2_PQ:
-        return UtxoExposure::PQ;
-    case TxoutType::PUBKEY:
-    case TxoutType::MULTISIG:
-    case TxoutType::WITNESS_V1_TAPROOT:
-        return UtxoExposure::LEGACY_EXPOSED;
-    case TxoutType::PUBKEYHASH:
-    case TxoutType::WITNESS_V0_KEYHASH:
-    case TxoutType::SCRIPTHASH:
-    case TxoutType::WITNESS_V0_SCRIPTHASH: {
-        if (spent_scripts.count(spk) > 0) {
-            return UtxoExposure::LEGACY_EXPOSED;
-        }
-        CTxDestination dest;
-        if (ExtractDestination(spk, dest) && wallet.IsAddressPreviouslySpent(dest)) {
-            return UtxoExposure::LEGACY_EXPOSED;
-        }
-        return UtxoExposure::LEGACY_HASHED;
-    }
-    default:
-        return UtxoExposure::OTHER;
-    }
-}
-
-} // namespace
-
 static RPCHelpMan getquantummigrationstatus()
 {
     return RPCHelpMan{"getquantummigrationstatus",
@@ -258,82 +205,31 @@ static RPCHelpMan getquantummigrationstatus()
     pwallet->BlockUntilSyncedToCurrentChain();
     LOCK(pwallet->cs_wallet);
 
-    const bool migration_enabled = pwallet->IsPQActive();
-    const bool is_descriptor = pwallet->IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS);
-    const auto bal = GetBalance(*pwallet);
-
-    const std::set<CScript> spent_scripts = CollectWalletSpentScripts(*pwallet);
-    CoinFilterParams filter;
-    filter.include_immature_coinbase = true;
-    filter.skip_locked = false;
-    filter.only_spendable = true;
-    const auto coins = AvailableCoins(*pwallet, /*coinControl=*/nullptr, /*feerate=*/std::nullopt, filter);
-
-    CAmount pq_balance{0}, exposed_balance{0}, hashed_balance{0};
-    int64_t pq_count{0}, exposed_count{0}, hashed_count{0};
-    for (const COutput& out : coins.All()) {
-        switch (ClassifyUtxoExposure(*pwallet, out.txout.scriptPubKey, spent_scripts)) {
-        case UtxoExposure::PQ:
-            pq_balance += out.txout.nValue;
-            ++pq_count;
-            break;
-        case UtxoExposure::LEGACY_EXPOSED:
-            exposed_balance += out.txout.nValue;
-            ++exposed_count;
-            break;
-        case UtxoExposure::LEGACY_HASHED:
-            hashed_balance += out.txout.nValue;
-            ++hashed_count;
-            break;
-        case UtxoExposure::OTHER:
-            break;
-        }
-    }
-
-    const CAmount remaining_legacy = exposed_balance + hashed_balance;
-    std::string phase;
-    std::string next_action;
-    if (!migration_enabled) {
-        phase = "inactive";
-        next_action = "Wait for P2WPQH (witness v2) activation on this chain before migrating";
-    } else if (!is_descriptor) {
-        phase = remaining_legacy > 0 ? "active" : "migrated";
-        next_action = "Run `migratewallet` to upgrade this legacy wallet to a descriptor wallet, then run `migratetopq`";
-    } else if (remaining_legacy == 0) {
-        phase = "migrated";
-        next_action = "All wallet outputs are migrated to post-quantum P2WPQH (or wallet balance is zero)";
-    } else {
-        phase = "active";
-        if (exposed_balance > 0) {
-            next_action = "Run `migratetopq \"exposed_first\" true` to preview sweeping exposed legacy outputs, then pass false to broadcast";
-        } else {
-            next_action = "Run `migratetopq \"all\" true` to preview sweeping remaining hashed legacy outputs, then pass false to broadcast";
-        }
-    }
+    const auto st = GetQuantumMigrationStatus(*pwallet);
 
     UniValue balances(UniValue::VOBJ);
-    balances.pushKV("trusted", ValueFromAmount(bal.m_mine_trusted));
-    balances.pushKV("untrusted_pending", ValueFromAmount(bal.m_mine_untrusted_pending));
-    balances.pushKV("immature", ValueFromAmount(bal.m_mine_immature));
-    balances.pushKV("watchonly_trusted", ValueFromAmount(bal.m_watchonly_trusted));
+    balances.pushKV("trusted", ValueFromAmount(st.balance_trusted));
+    balances.pushKV("untrusted_pending", ValueFromAmount(st.balance_untrusted_pending));
+    balances.pushKV("immature", ValueFromAmount(st.balance_immature));
+    balances.pushKV("watchonly_trusted", ValueFromAmount(st.balance_watchonly_trusted));
 
     UniValue result(UniValue::VOBJ);
-    result.pushKV("walletname", pwallet->GetName());
-    result.pushKV("migration_enabled", migration_enabled);
-    result.pushKV("is_descriptor_wallet", is_descriptor);
-    result.pushKV("phase", phase);
-    result.pushKV("txcount", static_cast<int>(pwallet->mapWallet.size()));
+    result.pushKV("walletname", st.wallet_name);
+    result.pushKV("migration_enabled", st.migration_enabled);
+    result.pushKV("is_descriptor_wallet", st.is_descriptor_wallet);
+    result.pushKV("phase", st.phase);
+    result.pushKV("txcount", st.tx_count);
     result.pushKV("balances", std::move(balances));
-    result.pushKV("pq_balance", ValueFromAmount(pq_balance));
-    result.pushKV("pq_utxo_count", pq_count);
-    result.pushKV("legacy_exposed_balance", ValueFromAmount(exposed_balance));
-    result.pushKV("legacy_exposed_utxo_count", exposed_count);
-    result.pushKV("legacy_hashed_balance", ValueFromAmount(hashed_balance));
-    result.pushKV("legacy_hashed_utxo_count", hashed_count);
-    result.pushKV("exposure_is_lower_bound", true);
-    result.pushKV("migrated_balance", ValueFromAmount(pq_balance));
-    result.pushKV("remaining_legacy_balance", ValueFromAmount(remaining_legacy));
-    result.pushKV("recommended_next_action", next_action);
+    result.pushKV("pq_balance", ValueFromAmount(st.pq_balance));
+    result.pushKV("pq_utxo_count", st.pq_utxo_count);
+    result.pushKV("legacy_exposed_balance", ValueFromAmount(st.legacy_exposed_balance));
+    result.pushKV("legacy_exposed_utxo_count", st.legacy_exposed_utxo_count);
+    result.pushKV("legacy_hashed_balance", ValueFromAmount(st.legacy_hashed_balance));
+    result.pushKV("legacy_hashed_utxo_count", st.legacy_hashed_utxo_count);
+    result.pushKV("exposure_is_lower_bound", st.exposure_is_lower_bound);
+    result.pushKV("migrated_balance", ValueFromAmount(st.pq_balance));
+    result.pushKV("remaining_legacy_balance", ValueFromAmount(st.remaining_legacy_balance));
+    result.pushKV("recommended_next_action", st.recommended_next_action);
     return result;
 },
     };
@@ -392,212 +288,64 @@ static RPCHelpMan migratetopq()
     if (!pwallet) return UniValue::VNULL;
 
     const std::string mode = request.params[0].isNull() ? "exposed_first" : request.params[0].get_str();
-    if (mode != "exposed_first" && mode != "all" && mode != "hashed_only") {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "mode must be \"exposed_first\", \"all\", or \"hashed_only\"");
-    }
     const bool dry_run = request.params[1].isNull() ? true : request.params[1].get_bool();
-    const int64_t max_tx_weight = request.params[3].isNull() ? int64_t{MAX_STANDARD_TX_WEIGHT} : request.params[3].getInt<int64_t>();
-    if (max_tx_weight < 4000 || max_tx_weight > int64_t{MAX_STANDARD_TX_WEIGHT}) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("max_tx_weight must be between 4000 and %u", MAX_STANDARD_TX_WEIGHT));
+    std::optional<CFeeRate> custom_fee_rate;
+    if (!request.params[2].isNull()) {
+        custom_fee_rate = CFeeRate{AmountFromValue(request.params[2], /*decimals=*/3)};
     }
+    const int64_t max_tx_weight = request.params[3].isNull() ? int64_t{MAX_STANDARD_TX_WEIGHT} : request.params[3].getInt<int64_t>();
 
     pwallet->BlockUntilSyncedToCurrentChain();
     LOCK(pwallet->cs_wallet);
 
-    if (!pwallet->IsPQActive()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum migration disabled: P2WPQH (witness v2) is not active on this chain yet");
-    }
-    if (!pwallet->IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)) {
-        throw JSONRPCError(RPC_WALLET_ERROR,
-            "Legacy wallets cannot run migratetopq (descriptor wallet required). "
-            "Run `migratewallet` first to upgrade this wallet to a descriptor wallet, then retry `migratetopq`.");
-    }
-    if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Private keys are disabled for this wallet");
-    }
-
-    if (!dry_run) {
-        EnsureWalletIsUnlocked(*pwallet);
-        if (!pwallet->GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false)) {
-            if (const auto res{pwallet->SetupMissingPQDescriptors()}; !res) {
-                throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
-            }
+    const auto outcome = ExecuteQuantumMigration(*pwallet, mode, dry_run, custom_fee_rate, max_tx_weight);
+    if (!outcome) {
+        switch (outcome.error) {
+        case QuantumMigrationError::INVALID_PARAMETER:
+            throw JSONRPCError(RPC_INVALID_PARAMETER, outcome.error_message);
+        case QuantumMigrationError::UNLOCK_NEEDED:
+            throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, outcome.error_message);
+        case QuantumMigrationError::KEYPOOL_RAN_OUT:
+            throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, outcome.error_message);
+        case QuantumMigrationError::INSUFFICIENT_FUNDS:
+            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, outcome.error_message);
+        case QuantumMigrationError::WALLET_ERROR:
+        case QuantumMigrationError::NONE:
+            throw JSONRPCError(RPC_WALLET_ERROR, outcome.error_message);
         }
     }
 
-    CCoinControl base_cc;
-    CFeeRate fee_rate = GetMinimumFeeRate(*pwallet, base_cc, /*feeCalc=*/nullptr);
-    if (!request.params[2].isNull()) {
-        const CFeeRate user_rate{AmountFromValue(request.params[2], /*decimals=*/3)};
-        if (user_rate < fee_rate) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER,
-                strprintf("fee_rate (%s) is below wallet minimum (%s)",
-                          user_rate.ToString(FeeEstimateMode::SAT_VB),
-                          fee_rate.ToString(FeeEstimateMode::SAT_VB)));
-        }
-        fee_rate = user_rate;
-    }
-
-    struct Candidate {
-        COutPoint outpoint;
-        CAmount value;
-        int64_t est_weight;
-        bool exposed;
-    };
-
-    const std::set<CScript> spent_scripts = CollectWalletSpentScripts(*pwallet);
-    CoinFilterParams filter;
-    filter.only_spendable = true;
-    filter.include_immature_coinbase = false;
-    filter.skip_locked = true;
-    const auto avail = AvailableCoins(*pwallet, /*coinControl=*/nullptr, fee_rate, filter);
-
-    std::vector<Candidate> exposed_cands, hashed_cands;
-    for (const COutput& out : avail.All()) {
-        if (!out.safe) continue;
-        const auto cls = ClassifyUtxoExposure(*pwallet, out.txout.scriptPubKey, spent_scripts);
-        if (cls != UtxoExposure::LEGACY_EXPOSED && cls != UtxoExposure::LEGACY_HASHED) continue;
-        const int vbytes = out.input_bytes > 0 ? out.input_bytes : 150;
-        // Conservative 4x weight factor plus small margin for DER signature variance (2 bytes = 8 WU)
-        const int64_t est_w = int64_t{vbytes} * WITNESS_SCALE_FACTOR + 8;
-        Candidate c{out.outpoint, out.txout.nValue, est_w, cls == UtxoExposure::LEGACY_EXPOSED};
-        if (c.exposed) {
-            exposed_cands.push_back(c);
-        } else {
-            hashed_cands.push_back(c);
-        }
-    }
-
-    auto by_value_desc = [](const Candidate& a, const Candidate& b) {
-        if (a.value != b.value) return a.value > b.value;
-        return a.outpoint < b.outpoint;
-    };
-    std::sort(exposed_cands.begin(), exposed_cands.end(), by_value_desc);
-    std::sort(hashed_cands.begin(), hashed_cands.end(), by_value_desc);
-
-    std::vector<Candidate> selected;
-    if (mode == "exposed_first") {
-        selected = std::move(exposed_cands);
-    } else if (mode == "hashed_only") {
-        selected = std::move(hashed_cands);
-    } else {
-        selected.reserve(exposed_cands.size() + hashed_cands.size());
-        selected.insert(selected.end(), exposed_cands.begin(), exposed_cands.end());
-        selected.insert(selected.end(), hashed_cands.begin(), hashed_cands.end());
-    }
-
-    // Reserve header + SegWit marker + 1 P2WPQH output (43B * 4 = 172 WU) + CompactSize safety margin.
-    constexpr int64_t BASE_TX_OVERHEAD_WU{512};
-    const CScript sample_pq_spk = CScript{} << OP_2 << std::vector<unsigned char>(32, 0x00);
-    const CAmount pq_dust = GetDustThreshold(CTxOut{0, sample_pq_spk}, CFeeRate{DUST_RELAY_TX_FEE});
-
-    std::vector<std::vector<Candidate>> batches;
-    std::vector<Candidate> cur;
-    int64_t cur_weight = BASE_TX_OVERHEAD_WU;
-    for (const Candidate& c : selected) {
-        if (!cur.empty() && cur_weight + c.est_weight > max_tx_weight) {
-            batches.push_back(std::move(cur));
-            cur.clear();
-            cur_weight = BASE_TX_OVERHEAD_WU;
-        }
-        cur.push_back(c);
-        cur_weight += c.est_weight;
-    }
-    if (!cur.empty()) {
-        batches.push_back(std::move(cur));
-    }
-
+    const auto& mr = outcome.result;
     UniValue batches_arr(UniValue::VARR);
-    int64_t tx_count{0}, total_inputs{0}, skipped_dust{0};
-    CAmount total_in{0}, total_fee{0}, total_out{0};
-
-    for (const auto& batch : batches) {
-        CAmount batch_in{0};
-        int64_t batch_w{BASE_TX_OVERHEAD_WU};
-        bool has_exp{false}, has_hash{false};
-        for (const Candidate& c : batch) {
-            batch_in += c.value;
-            batch_w += c.est_weight;
-            if (c.exposed) has_exp = true; else has_hash = true;
-        }
-        const std::string cls_str = (has_exp && has_hash) ? "mixed" : (has_exp ? "exposed" : "hashed");
-        const int64_t est_vb = (batch_w + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
-        const CAmount est_fee = fee_rate.GetFee(est_vb);
-        if (batch_in <= est_fee + pq_dust) {
-            skipped_dust += static_cast<int64_t>(batch.size());
-            continue;
-        }
-
+    for (const auto& b : mr.batches) {
         UniValue bobj(UniValue::VOBJ);
-        bobj.pushKV("exposure_class", cls_str);
-        bobj.pushKV("input_count", static_cast<int64_t>(batch.size()));
-        bobj.pushKV("input_value", ValueFromAmount(batch_in));
-
-        if (dry_run) {
-            const CAmount out_val = batch_in - est_fee;
-            bobj.pushKV("fee", ValueFromAmount(est_fee));
-            bobj.pushKV("output_value", ValueFromAmount(out_val));
-            bobj.pushKV("weight", batch_w);
-            total_fee += est_fee;
-            total_out += out_val;
-        } else {
-            const auto op_dest = pwallet->GetNewDestination(OutputType::BECH32_PQ, "pq-migration");
-            if (!op_dest) {
-                throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, util::ErrorString(op_dest).original);
-            }
-            CCoinControl cc;
-            cc.m_allow_other_inputs = false;
-            cc.m_feerate = fee_rate;
-            cc.m_change_type = OutputType::BECH32_PQ;
-            for (const Candidate& c : batch) {
-                cc.Select(c.outpoint);
-            }
-            std::vector<CRecipient> recipients{
-                CRecipient{*op_dest, batch_in, /*fSubtractFeeFromAmount=*/true},
-            };
-            auto created = CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
-            if (!created) {
-                throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(created).original);
-            }
-            const CTransactionRef& tx = created->tx;
-            const int64_t actual_w = GetTransactionWeight(*tx);
-            if (actual_w > max_tx_weight) {
-                throw JSONRPCError(RPC_WALLET_ERROR,
-                    strprintf("Signed migration batch weight (%lld WU) exceeds max_tx_weight (%lld WU)", actual_w, max_tx_weight));
-            }
-            const CAmount actual_fee = created->fee;
-            const CAmount actual_out = batch_in - actual_fee;
-            mapValue_t map_value;
-            map_value["comment"] = "quantum-migration:" + cls_str;
-            pwallet->CommitTransaction(tx, std::move(map_value), /*orderForm=*/{});
-
-            bobj.pushKV("fee", ValueFromAmount(actual_fee));
-            bobj.pushKV("output_value", ValueFromAmount(actual_out));
-            bobj.pushKV("weight", actual_w);
-            bobj.pushKV("destination", EncodeDestination(*op_dest));
-            bobj.pushKV("txid", tx->GetHash().GetHex());
-            total_fee += actual_fee;
-            total_out += actual_out;
+        bobj.pushKV("exposure_class", b.exposure_class);
+        bobj.pushKV("input_count", b.input_count);
+        bobj.pushKV("input_value", ValueFromAmount(b.input_value));
+        bobj.pushKV("fee", ValueFromAmount(b.fee));
+        bobj.pushKV("output_value", ValueFromAmount(b.output_value));
+        bobj.pushKV("weight", b.weight);
+        if (b.destination.has_value()) {
+            bobj.pushKV("destination", *b.destination);
         }
-
-        total_in += batch_in;
-        total_inputs += static_cast<int64_t>(batch.size());
-        ++tx_count;
+        if (b.txid.has_value()) {
+            bobj.pushKV("txid", *b.txid);
+        }
         batches_arr.push_back(std::move(bobj));
     }
 
     UniValue res(UniValue::VOBJ);
-    res.pushKV("dry_run", dry_run);
-    res.pushKV("mode", mode);
-    res.pushKV("fee_rate_sat_vb", static_cast<double>(fee_rate.GetFeePerK()) / 1000.0);
-    res.pushKV("max_tx_weight", max_tx_weight);
-    res.pushKV("tx_count", tx_count);
-    res.pushKV("total_inputs", total_inputs);
-    res.pushKV("skipped_dust_inputs", skipped_dust);
-    res.pushKV("total_input_value", ValueFromAmount(total_in));
-    res.pushKV("total_fee", ValueFromAmount(total_fee));
-    res.pushKV("total_output_value", ValueFromAmount(total_out));
-    res.pushKV("estimated_signing_seconds", std::round(total_inputs * 1.0) / 100.0);
+    res.pushKV("dry_run", mr.dry_run);
+    res.pushKV("mode", mr.mode);
+    res.pushKV("fee_rate_sat_vb", mr.fee_rate_sat_vb);
+    res.pushKV("max_tx_weight", mr.max_tx_weight);
+    res.pushKV("tx_count", mr.tx_count);
+    res.pushKV("total_inputs", mr.total_inputs);
+    res.pushKV("skipped_dust_inputs", mr.skipped_dust_inputs);
+    res.pushKV("total_input_value", ValueFromAmount(mr.total_input_value));
+    res.pushKV("total_fee", ValueFromAmount(mr.total_fee));
+    res.pushKV("total_output_value", ValueFromAmount(mr.total_output_value));
+    res.pushKV("estimated_signing_seconds", mr.estimated_signing_seconds);
     res.pushKV("batches", std::move(batches_arr));
     return res;
 },

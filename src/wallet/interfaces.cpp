@@ -27,6 +27,7 @@
 #include <wallet/fees.h>
 #include <wallet/types.h>
 #include <wallet/load.h>
+#include <wallet/quantum_migration.h>
 #include <wallet/receive.h>
 #include <wallet/rpc/wallet.h>
 #include <wallet/spend.h>
@@ -529,6 +530,33 @@ public:
         RemoveWallet(m_context, m_wallet, /*load_on_start=*/false);
     }
     bool isLegacy() override { return m_wallet->IsLegacy(); }
+    interfaces::QuantumMigrationStatus getQuantumMigrationStatus() override
+    {
+        LOCK(m_wallet->cs_wallet);
+        return GetQuantumMigrationStatus(*m_wallet);
+    }
+    bool tryGetQuantumMigrationStatus(interfaces::QuantumMigrationStatus& status) override
+    {
+        TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
+        if (!locked_wallet) {
+            return false;
+        }
+        status = GetQuantumMigrationStatus(*m_wallet);
+        return true;
+    }
+    util::Result<interfaces::QuantumMigrationResult> migrateToPQ(
+        const std::string& mode,
+        bool dry_run,
+        std::optional<CFeeRate> fee_rate,
+        int64_t max_tx_weight) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        auto outcome = ExecuteQuantumMigration(*m_wallet, mode, dry_run, fee_rate, max_tx_weight);
+        if (!outcome) {
+            return util::Error{Untranslated(outcome.error_message)};
+        }
+        return std::move(outcome.result);
+    }
     std::unique_ptr<Handler> handleUnload(UnloadFn fn) override
     {
         return MakeSignalHandler(m_wallet->NotifyUnload.connect(fn));

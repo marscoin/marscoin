@@ -365,6 +365,7 @@ BITCOIN_CORE_H = \
   wallet/fees.h \
   wallet/load.h \
   wallet/migrate.h \
+  wallet/quantum_migration.h \
   wallet/receive.h \
   wallet/rpc/util.h \
   wallet/rpc/wallet.h \
@@ -527,6 +528,7 @@ libmarscoin_wallet_a_SOURCES = \
   wallet/interfaces.cpp \
   wallet/load.cpp \
   wallet/migrate.cpp \
+  wallet/quantum_migration.cpp \
   wallet/receive.cpp \
   wallet/rpc/auxpow.cpp \
   rpc/auxpow_miner.cpp \

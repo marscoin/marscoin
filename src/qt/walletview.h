@@ -98,6 +98,8 @@ public Q_SLOTS:
     void changePassphrase();
     /** Ask for passphrase to unlock wallet temporarily */
     void unlockWallet();
+    /** Open the post-quantum migration wizard (WO-017 / MQ-24b) */
+    void migrateToQuantumSafe();
 
     /** Show used sending addresses */
     void usedSendingAddresses();
