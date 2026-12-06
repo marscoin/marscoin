@@ -101,8 +101,8 @@ class WalletPQPSBTTest(BitcoinTestFramework):
         fin = node.finalizepsbt(signed_partial["psbt"])
         assert_equal(fin["complete"], True)
         txid = node.sendrawtransaction(fin["hex"])
-        self.generatetoaddress(node, 1, alice_miner)
-        assert_greater_than(node.getrawtransaction(txid, True)["confirmations"], 0)
+        blk = self.generatetoaddress(node, 1, alice_miner)[0]
+        assert_greater_than(node.getrawtransaction(txid, True, blk)["confirmations"], 0)
 
         # 2. Multi-party combinepsbt: 1 input from Alice + 1 input from Bob signed separately!
         ua = next(u for u in wa.listunspent() if u["amount"] == Decimal("1.0"))
@@ -129,8 +129,8 @@ class WalletPQPSBTTest(BitcoinTestFramework):
         fin_joint = node.finalizepsbt(combined)
         assert_equal(fin_joint["complete"], True)
         j_txid = node.sendrawtransaction(fin_joint["hex"])
-        self.generatetoaddress(node, 1, alice_miner)
-        assert_greater_than(node.getrawtransaction(j_txid, True)["confirmations"], 0)
+        j_blk = self.generatetoaddress(node, 1, alice_miner)[0]
+        assert_greater_than(node.getrawtransaction(j_txid, True, j_blk)["confirmations"], 0)
 
         # 3. Verify EVERY BIP 341 sighash type end-to-end through MARSPQ partial sig -> finalize -> mine
         sighash_modes = [

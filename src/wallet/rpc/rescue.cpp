@@ -226,30 +226,61 @@ RPCHelpMan postrescuecommitment()
             if (pwallet->IsPQActive()) {
                 cc.m_change_type = OutputType::BECH32_PQ;
             }
-            // After H_bg, commitments can only be funded from P2WPQH UTXOs.
-            if (cp.IsBreakGlassActive(next_height) || cp.IsBreakGlassMempoolCutoff(next_height)) {
+            // After H_bg (or during pre-H_bg mempool cutoff), commitments can only be funded
+            // from P2WPQH UTXOs. Pick the minimum number of largest safe PQ inputs needed to
+            // cover burn_amount + estimated fee so we never sign the entire wallet or exceed
+            // MAX_STANDARD_TX_WEIGHT.
+            std::vector<COutput> pq_candidates;
+            const bool pq_only = cp.IsBreakGlassActive(next_height) || cp.IsBreakGlassMempoolCutoff(next_height);
+            if (pq_only) {
                 CoinFilterParams filter;
                 filter.only_spendable = true;
                 const auto avail = AvailableCoins(*pwallet, nullptr, std::nullopt, filter);
-                bool any_pq = false;
                 for (const COutput& out : avail.All()) {
                     if (out.safe && rescue::IsP2WPQHScript(out.txout.scriptPubKey)) {
-                        cc.Select(out.outpoint);
-                        any_pq = true;
+                        pq_candidates.push_back(out);
                     }
                 }
-                if (!any_pq) {
+                if (pq_candidates.empty()) {
                     throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS,
                         "Break-glass active/imminent and wallet has no spendable P2WPQH UTXOs to fund commitment; "
                         "submit (aid, sdp) to a stateless rescue aggregator instead");
                 }
+                std::sort(pq_candidates.begin(), pq_candidates.end(),
+                          [](const COutput& a, const COutput& b) { return a.txout.nValue > b.txout.nValue; });
                 cc.m_allow_other_inputs = false;
             }
 
             std::vector<CRecipient> recipients{
                 CRecipient{CNoDestination{mrc_script}, burn_amount, /*fSubtractFeeFromAmount=*/false},
             };
-            auto created = CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+            auto build_commit_tx = [&]() -> util::Result<CreatedTransactionResult> {
+                if (!pq_only) {
+                    return CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                }
+                const CFeeRate min_rate = GetMinimumFeeRate(*pwallet, cc, /*feeCalc=*/nullptr);
+                // ~2,015 vB per P2WPQH input (SLH-DSA-SHA2-128s); keep tx under MAX_STANDARD_TX_WEIGHT (400,000 WU).
+                constexpr int64_t EST_PQ_INPUT_VB = 2050;
+                constexpr size_t MAX_PQ_INPUTS = 48;
+                CAmount selected_val = 0;
+                size_t selected_cnt = 0;
+                const size_t limit = std::min(pq_candidates.size(), MAX_PQ_INPUTS);
+                bilingual_str last_err;
+                for (size_t i = 0; i < limit; ++i) {
+                    cc.Select(pq_candidates[i].outpoint);
+                    selected_val += pq_candidates[i].txout.nValue;
+                    ++selected_cnt;
+                    const CAmount est_fee = min_rate.GetFee(static_cast<int64_t>(selected_cnt) * EST_PQ_INPUT_VB + 200);
+                    if (selected_val < burn_amount + est_fee && i + 1 < limit) {
+                        continue;
+                    }
+                    auto attempt = CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                    if (attempt) return attempt;
+                    last_err = util::ErrorString(attempt);
+                }
+                return util::Error{last_err};
+            };
+            auto created = build_commit_tx();
             if (!created) {
                 throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, util::ErrorString(created).original);
             }
