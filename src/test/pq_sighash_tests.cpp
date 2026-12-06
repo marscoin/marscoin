@@ -9,6 +9,7 @@
 #include <core_io.h>
 #include <crypto/pq_sphincs.h>
 #include <crypto/sha256.h>
+#include <hash.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <script/script.h>
@@ -338,6 +339,179 @@ BOOST_AUTO_TEST_CASE(p2wpqh_sign_transaction_hash_types)
     std::map<int, bilingual_str> input_errors;
     ::SignTransaction(tx, &provider, coins, 0x04, input_errors);
     BOOST_CHECK(tx.vin[0].scriptWitness.IsNull());
+}
+
+BOOST_AUTO_TEST_CASE(p2wpqh_verify_witness_program_exhaustive)
+{
+    // Exhaustive sweep of GetParamSetInfo across 0x00..0xff (D-04 / MQ-14 / WO-020):
+    // only 0x01 (SLH-DSA-SHA2-128s) is active; 0x00 (retired) and 0x02..0xff return nullptr.
+    for (int id = 0; id <= 0xff; ++id) {
+        const auto* info = pq::sphincs::GetParamSetInfo(static_cast<uint8_t>(id));
+        if (id == PARAM_SET_ID) {
+            BOOST_REQUIRE(info != nullptr);
+            BOOST_CHECK(info->id == ParameterSet::SLH_DSA_SHA2_128S);
+            BOOST_CHECK_EQUAL(info->public_key_size, 32U);
+            BOOST_CHECK_EQUAL(info->secret_key_size, 64U);
+            BOOST_CHECK_EQUAL(info->signature_size, 7856U);
+            BOOST_CHECK_EQUAL(info->seed_size, 16U);
+        } else {
+            BOOST_CHECK_MESSAGE(info == nullptr, "unexpected param set id " << id);
+        }
+    }
+
+    std::string error;
+    std::vector<unsigned char> pubkey, privkey, other_pk, other_sk;
+    BOOST_REQUIRE(pq::sphincs::GenerateKeypair(ParameterSet::SLH_DSA_SHA2_128S, pubkey, privkey, error));
+    BOOST_REQUIRE(pq::sphincs::GenerateKeypair(ParameterSet::SLH_DSA_SHA2_128S, other_pk, other_sk, error));
+
+    const Spend base{MakeSpend(pubkey)};
+    const std::vector<unsigned char> valid_payload{SignInput0(base.tx, base.spent, SIGHASH_DEFAULT, pubkey, privkey)};
+
+    auto run_flags = [](const CMutableTransaction& tx, const std::vector<CTxOut>& spent, unsigned int flags, ScriptError& err) {
+        PrecomputedTransactionData txdata;
+        txdata.Init(tx, std::vector<CTxOut>{spent}, /*force=*/true);
+        const MutableTransactionSignatureChecker checker{&tx, 0, spent[0].nValue, txdata, MissingDataBehavior::FAIL};
+        return VerifyScript(tx.vin[0].scriptSig, spent[0].scriptPubKey, &tx.vin[0].scriptWitness, flags, checker, &err);
+    };
+
+    // Valid baseline
+    {
+        Spend s{base};
+        SetWitness(s.tx, valid_payload, pubkey);
+        ScriptError err;
+        BOOST_CHECK(run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+    }
+
+    // Wrong pubkey -> SCRIPT_ERR_PQ_PROGRAM_MISMATCH
+    {
+        Spend s{base};
+        SetWitness(s.tx, valid_payload, other_pk);
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_PROGRAM_MISMATCH);
+    }
+
+    // Retired 0x00 and unknown 0x02 / 0xff param set IDs -> SCRIPT_ERR_PQ_UNSUPPORTED_PARAM_SET
+    for (const uint8_t bad_id : {uint8_t{0x00}, uint8_t{0x02}, uint8_t{0xff}}) {
+        Spend s{base};
+        s.tx.vin[0].scriptWitness.stack = {valid_payload, {bad_id}, pubkey};
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_UNSUPPORTED_PARAM_SET);
+    }
+
+    // 0-byte and 2-byte param ID stack items -> SCRIPT_ERR_PQ_UNSUPPORTED_PARAM_SET
+    for (const std::vector<unsigned char>& bad_raw : {std::vector<unsigned char>{}, std::vector<unsigned char>{0x01, 0x01}}) {
+        Spend s{base};
+        s.tx.vin[0].scriptWitness.stack = {valid_payload, bad_raw, pubkey};
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_UNSUPPORTED_PARAM_SET);
+    }
+
+    // Mismatched param set byte inside sig_payload[0] -> SCRIPT_ERR_PQ_SIG_FORMAT
+    for (const uint8_t bad_sig_id : {uint8_t{0x00}, uint8_t{0x02}, uint8_t{0xff}}) {
+        Spend s{base};
+        auto bad_payload = valid_payload;
+        bad_payload[0] = bad_sig_id;
+        SetWitness(s.tx, bad_payload, pubkey);
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_SIG_FORMAT);
+    }
+
+    // Wrong pubkey lengths (0, 31, 33) -> SCRIPT_ERR_PQ_PUBKEY_SIZE
+    for (const size_t bad_pk_len : {size_t{0}, size_t{31}, size_t{33}}) {
+        Spend s{base};
+        s.tx.vin[0].scriptWitness.stack = {valid_payload, {PARAM_SET_ID}, std::vector<unsigned char>(bad_pk_len, 0x42)};
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_PUBKEY_SIZE);
+    }
+
+    // Bit-flipped signatures (first sig byte, middle byte, last byte) -> SCRIPT_ERR_PQ_SIG_VERIFY
+    for (const size_t flip_pos : {size_t{1}, valid_payload.size() / 2, valid_payload.size() - 1}) {
+        Spend s{base};
+        auto flipped = valid_payload;
+        flipped[flip_pos] ^= 0x01;
+        SetWitness(s.tx, flipped, pubkey);
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_SIG_VERIFY);
+    }
+
+    // Wrong payload lengths (0, 1, 7856, 7859) -> SCRIPT_ERR_PQ_SIG_FORMAT
+    for (const size_t bad_len : {size_t{0}, size_t{1}, size_t{7856}, size_t{7859}}) {
+        Spend s{base};
+        std::vector<unsigned char> bad(bad_len, 0x00);
+        if (!bad.empty()) bad[0] = PARAM_SET_ID;
+        SetWitness(s.tx, bad, pubkey);
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_SIG_FORMAT);
+    }
+
+    // Stack sizes 0, 1, 2, 4
+    {
+        Spend s{base};
+        s.tx.vin[0].scriptWitness.stack = {};
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
+    }
+    for (const size_t stack_sz : {size_t{1}, size_t{2}, size_t{4}}) {
+        Spend s{base};
+        s.tx.vin[0].scriptWitness.stack.assign(stack_sz, {PARAM_SET_ID});
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+    }
+
+    // Non-empty scriptSig on native witness v2 -> SCRIPT_ERR_WITNESS_MALLEATED
+    {
+        Spend s{base};
+        s.tx.vin[0].scriptSig = CScript() << OP_0;
+        SetWitness(s.tx, valid_payload, pubkey);
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_WITNESS_MALLEATED);
+    }
+
+    // Program lengths 31 and 33 fall through to unknown witness program rule:
+    // valid under consensus flags, rejected under DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM.
+    for (const size_t prog_len : {size_t{31}, size_t{33}}) {
+        Spend s{base};
+        s.spent[0].scriptPubKey = CScript() << OP_2 << std::vector<unsigned char>(prog_len, 0xaa);
+        s.tx.vin[0].scriptWitness.stack = {{0x01}};
+        ScriptError err;
+        BOOST_CHECK(run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
+    }
+
+    // P2SH-wrapped witness v2 (D-05 / BIP341-style): not enforced as P2WPQH; treated as
+    // unknown witness program (discouraged in standardness, passes consensus flags).
+    {
+        Spend s{base};
+        const CScript redeem = P2WPQHScript(pubkey);
+        const uint160 h160 = Hash160(redeem);
+        s.spent[0].scriptPubKey = CScript() << OP_HASH160 << std::vector<unsigned char>(h160.begin(), h160.end()) << OP_EQUAL;
+        s.tx.vin[0].scriptSig = CScript() << std::vector<unsigned char>(redeem.begin(), redeem.end());
+        s.tx.vin[0].scriptWitness.stack = {{0x01}};
+        ScriptError err;
+        BOOST_CHECK(run_flags(s.tx, s.spent, PQ_FLAGS, err));
+        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
+    }
+
+    // Pre-activation (SCRIPT_VERIFY_WITNESS_V2 inactive): witness v2 passes as anyone-can-spend.
+    {
+        Spend s{base};
+        s.tx.vin[0].scriptWitness.stack = {{0xde, 0xad}};
+        ScriptError err;
+        BOOST_CHECK(run_flags(s.tx, s.spent, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, err));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

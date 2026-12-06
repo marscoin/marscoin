@@ -26,6 +26,9 @@ bool InitCache(CacheHandle& cache, Span<const unsigned char> key, std::string& e
 bool HashOnce(const CacheHandle& cache, Span<const unsigned char> input, std::array<unsigned char, 32>& hash_out, std::string& error);
 void ReleaseCache(CacheHandle& cache);
 
+//! Test-only fault injection for exercising fail-closed PoW error paths (WO-020 / MQ-15).
+void SetFailureInjectionForTesting(bool fail_init, bool fail_hash);
+
 } // namespace randomx
 
 #endif // BITCOIN_RANDOMX_WRAPPER_H

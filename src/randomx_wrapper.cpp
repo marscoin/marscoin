@@ -6,9 +6,14 @@
 
 #include "crypto/randomx_vendor/src/randomx.h"
 
+#include <atomic>
+
 namespace randomx {
 
 namespace {
+
+std::atomic<bool> g_fail_init_for_test{false};
+std::atomic<bool> g_fail_hash_for_test{false};
 
 randomx_flags BuildFlags(const bool allow_jit)
 {
@@ -25,6 +30,11 @@ randomx_flags BuildFlags(const bool allow_jit)
 
 bool InitCache(CacheHandle& cache, Span<const unsigned char> key, std::string& error)
 {
+    if (g_fail_init_for_test.load(std::memory_order_relaxed)) {
+        ReleaseCache(cache);
+        error = "Injected RandomX InitCache failure";
+        return false;
+    }
     if (key.empty()) {
         error = "RandomX cache key cannot be empty";
         return false;
@@ -63,6 +73,10 @@ bool InitCache(CacheHandle& cache, Span<const unsigned char> key, std::string& e
 
 bool HashOnce(const CacheHandle& cache, Span<const unsigned char> input, std::array<unsigned char, 32>& hash_out, std::string& error)
 {
+    if (g_fail_hash_for_test.load(std::memory_order_relaxed)) {
+        error = "Injected RandomX HashOnce failure";
+        return false;
+    }
     if (!cache.initialized) {
         error = "RandomX cache is not initialized";
         return false;
@@ -98,6 +112,12 @@ void ReleaseCache(CacheHandle& cache)
     }
     cache.key.clear();
     cache.initialized = false;
+}
+
+void SetFailureInjectionForTesting(bool fail_init, bool fail_hash)
+{
+    g_fail_init_for_test.store(fail_init, std::memory_order_relaxed);
+    g_fail_hash_for_test.store(fail_hash, std::memory_order_relaxed);
 }
 
 } // namespace randomx

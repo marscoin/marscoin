@@ -591,6 +591,53 @@ BOOST_AUTO_TEST_CASE(RandomX_wrapper_deterministic_vectors)
 
     randomx::ReleaseCache(cache);
 }
+
+BOOST_AUTO_TEST_CASE(RandomX_injected_failure_fails_closed)
+{
+    struct Guard {
+        ~Guard() { randomx::SetFailureInjectionForTesting(false, false); }
+    } guard;
+
+    const auto mq_params = CreateChainParams(*m_node.args, ChainType::MARSQNET);
+    Consensus::Params cp = mq_params->GetConsensus();
+    cp.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+    cp.fPowUseRandomX = true;
+
+    CBlockHeader hdr = mq_params->GenesisBlock().GetBlockHeader();
+    hdr.nBits = 0x207fffff; // trivial target — only a PoW failure can reject this header
+    const uint256 key_a{uint256::ONE};
+    const uint256 key_b = uint256{"0000000000000000000000000000000000000000000000000000000000000002"};
+
+    // Baseline wrapper error paths (empty key, empty input, null VM handle).
+    {
+        randomx::CacheHandle bad;
+        std::string err;
+        BOOST_CHECK(!randomx::InitCache(bad, {}, err));
+        bad.initialized = true;
+        bad.vm = nullptr;
+        std::array<unsigned char, 32> out{};
+        const std::array<unsigned char, 4> sample{1, 2, 3, 4};
+        BOOST_CHECK(!randomx::HashOnce(bad, {}, out, err));
+        BOOST_CHECK(!randomx::HashOnce(bad, sample, out, err));
+    }
+
+    // Injected InitCache failure MUST fail closed (std::nullopt + false PoW).
+    randomx::SetFailureInjectionForTesting(/*fail_init=*/true, /*fail_hash=*/false);
+    BOOST_CHECK(!GetRandomXHash(hdr, key_a, PowHashCache::VALIDATION).has_value());
+    BOOST_CHECK(!CheckProofOfWorkWithKey(hdr, hdr.nBits, key_a, cp, PowHashCache::VALIDATION));
+    BOOST_CHECK(!CheckProofOfWork(hdr, hdr.nBits, cp, PowHashCache::VALIDATION));
+
+    // Injected HashOnce failure after valid InitCache MUST also fail closed.
+    randomx::SetFailureInjectionForTesting(/*fail_init=*/false, /*fail_hash=*/true);
+    BOOST_CHECK(!GetRandomXHash(hdr, key_b, PowHashCache::VALIDATION).has_value());
+    BOOST_CHECK(!CheckProofOfWorkWithKey(hdr, hdr.nBits, key_b, cp, PowHashCache::VALIDATION));
+
+    // Clearing fault injection restores normal deterministic verification.
+    randomx::SetFailureInjectionForTesting(false, false);
+    const auto h_ok = GetRandomXHash(hdr, key_b, PowHashCache::VALIDATION);
+    BOOST_REQUIRE(h_ok.has_value());
+    BOOST_CHECK(CheckProofOfWorkWithKey(hdr, hdr.nBits, key_b, cp, PowHashCache::VALIDATION));
+}
 #endif
 
 BOOST_AUTO_TEST_SUITE_END()

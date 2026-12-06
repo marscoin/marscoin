@@ -12,12 +12,14 @@
 #include <hash.h>
 #include <net.h>
 #include <node/miner.h>
+#include <pow.h>
 #include <signet.h>
 #include <uint256.h>
 #include <util/chaintype.h>
 #include <validation.h>
 
 #include <cmath>
+#include <limits>
 #include <string>
 
 #include <test/util/setup_common.h>
@@ -60,15 +62,50 @@ BOOST_AUTO_TEST_CASE(block_subsidy_test)
 
 BOOST_AUTO_TEST_CASE(subsidy_limit_test)
 {
+    // Marscoin uses nSubsidyHalvingInterval = 395,699 (668 Sols / ~1 Mars year),
+    // yielding ~39.59M MARS total coinbase issuance. Consensus MAX_MONEY in
+    // amount.h remains untouched for Stage 1 soft-fork compatibility.
     const auto chainParams = CreateChainParams(*m_node.args, ChainType::MAIN);
-    CAmount nSum = 0;
-    for (int nHeight = 0; nHeight < 14000000; nHeight += 1000) {
-        CAmount nSubsidy = GetBlockSubsidy(nHeight, chainParams->GetConsensus());
-        BOOST_CHECK(nSubsidy <= 50 * COIN);
+    const Consensus::Params& cp = chainParams->GetConsensus();
+    BOOST_CHECK_EQUAL(cp.nSubsidyHalvingInterval, 395699);
+    int64_t nSum = 0;
+    CAmount prev_subsidy = 50 * COIN;
+    for (int nHeight = 0; nHeight < 28000000; nHeight += 1000) {
+        CAmount nSubsidy = GetBlockSubsidy(nHeight, cp);
+        BOOST_CHECK(nSubsidy >= 0 && nSubsidy <= 50 * COIN);
+        BOOST_CHECK(nSubsidy <= prev_subsidy);
+        prev_subsidy = nSubsidy;
         nSum += nSubsidy * 1000;
-        BOOST_CHECK(MoneyRange(nSum));
     }
-    BOOST_CHECK_EQUAL(nSum, CAmount{2099999997690000});
+    BOOST_CHECK_EQUAL(nSum, int64_t{3959286408160000});
+}
+
+BOOST_AUTO_TEST_CASE(bip30_bip34_and_signet_params)
+{
+    // Mainnet binds BIP34Height to nPQWitnessActivationHeight (INT_MAX while unset = 0)
+    // so historical non-BIP34 blocks (0 and 940,187..946,528) validate during IBD.
+    const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
+    const auto& mcp = main_params->GetConsensus();
+    if (mcp.nPQWitnessActivationHeight == 0) {
+        BOOST_CHECK_EQUAL(mcp.BIP34Height, std::numeric_limits<int>::max());
+    } else {
+        BOOST_CHECK_EQUAL(mcp.BIP34Height, mcp.nPQWitnessActivationHeight);
+    }
+    BOOST_CHECK_EQUAL(mcp.nBreakGlassHeight, 0);
+
+    for (const ChainType ct : {ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
+        const auto p = CreateChainParams(*m_node.args, ct);
+        const auto& cp = p->GetConsensus();
+        BOOST_CHECK_EQUAL(cp.BIP34Height, 1);
+        BOOST_CHECK_EQUAL(cp.nPQWitnessActivationHeight, 1);
+        BOOST_CHECK_EQUAL(cp.nRescueHeight, 1);
+        BOOST_CHECK_EQUAL(cp.nBreakGlassHeight, 0);
+    }
+
+    // Signet genesis must satisfy its Scrypt proof-of-work target (WO-022 / MQ-49).
+    const auto signet_params = CreateChainParams(*m_node.args, ChainType::SIGNET);
+    const CBlockHeader sg = signet_params->GenesisBlock().GetBlockHeader();
+    BOOST_CHECK(CheckProofOfWork(sg.GetPoWHash(), sg.nBits, signet_params->GetConsensus()));
 }
 
 BOOST_AUTO_TEST_CASE(signet_parse_tests)
