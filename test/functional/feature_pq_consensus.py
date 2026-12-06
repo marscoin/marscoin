@@ -298,7 +298,7 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
 
         # 49-input tx MUST be accepted by mempool standardness!
         acc49 = n0.testmempoolaccept([tx49.serialize().hex()])[0]
-        assert_equal(acc49["allowed"], True, acc49)
+        assert acc49["allowed"] is True, acc49
 
         # Verify 49-input tx relays via mempool & mines on node0 -> node1
         tx49_id = n0.sendrawtransaction(tx49.serialize().hex())
