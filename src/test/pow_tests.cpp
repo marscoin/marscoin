@@ -623,6 +623,7 @@ BOOST_AUTO_TEST_CASE(RandomX_injected_failure_fails_closed)
 
     // Find a valid nonce under trivial target 0x207fffff (~50% pass per try) so fault
     // injection proves a genuinely valid header is rejected fail-closed.
+    hdr.nNonce = 0;
     while (!CheckProofOfWorkWithKey(hdr, hdr.nBits, key_b, cp, PowHashCache::VALIDATION)) {
         ++hdr.nNonce;
         BOOST_REQUIRE_LT(hdr.nNonce, 64U);
