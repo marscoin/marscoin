@@ -192,12 +192,13 @@ class PSBTTest(BitcoinTestFramework):
             if vin['txid'] != unconfirmed_txid:
                 assert_greater_than_or_equal(self.nodes[0].gettxout(vin['txid'], vin['vout'])['confirmations'], 2)
 
+        # Marscoin permanently disables RBF, so broadcasting the conflicting replacement is rejected
+        # while the input confirmation selection checks above still ran cleanly.
         signed_tx2 = wallet.walletprocesspsbt(psbtx2)
-        txid2 = self.nodes[0].sendrawtransaction(signed_tx2['hex'])
+        assert_raises_rpc_error(-26, "bip125-replacement-disallowed", self.nodes[0].sendrawtransaction, signed_tx2['hex'])
 
         mempool = self.nodes[0].getrawmempool()
-        assert txid1 not in mempool
-        assert txid2 in mempool
+        assert txid1 in mempool
 
         wallet.unloadwallet()
 
