@@ -77,10 +77,11 @@ MAX_OP_RETURN_RELAY = 256
 DEFAULT_MEMPOOL_EXPIRY_HOURS = 336  # hours
 
 MAGIC_BYTES = {
-    "mainnet": b"\xf9\xbe\xb4\xd9",   # mainnet
-    "testnet3": b"\x0b\x11\x09\x07",  # testnet3
+    "mainnet": b"\xfb\xc0\xb6\xdb",   # Marscoin mainnet
+    "testnet3": b"\xfa\xaf\xde\xed",  # Marscoin testnet
+    "testnet4": b"\xfc\xc1\xb7\xdc",  # Marscoin testnet4
     "regtest": b"\xfa\xbf\xb5\xda",   # regtest
-    "signet": b"\x0a\x03\xcf\x40",    # signet
+    "signet": b"\x0a\x03\xcf\x40",    # signet (default challenge)
 }
 
 def sha256(s):
