@@ -164,7 +164,7 @@ class WalletPQPSBTTest(BitcoinTestFramework):
             assert_equal(len(sp), 1)
             assert_equal(len(bytes.fromhex(sp[0]["value"])), 1 + SLH_128S_SIG_LEN + extra_byte)
             f = node.finalizepsbt(proc["psbt"])
-            assert_equal(f["complete"], True, f"finalizepsbt failed for sighash={mode}")
+            assert f["complete"] is True, f"finalizepsbt failed for sighash={mode}"
             stxid = node.sendrawtransaction(f["hex"])
             self.log.info(f"PSBT sighash {mode}: broadcast {stxid}")
         self.generatetoaddress(node, 1, alice_miner)
