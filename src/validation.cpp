@@ -2084,7 +2084,16 @@ bool Chainstate::SyncRescueDB()
         start_index = fork;
     }
 
-    const int first_height = std::max(consensus.nRescueHeight, start_index ? start_index->nHeight + 1 : consensus.nRescueHeight);
+    int min_height = consensus.nRescueHeight;
+    if (m_from_snapshot_blockhash) {
+        if (const CBlockIndex* snap_base = m_blockman.LookupBlockIndex(*m_from_snapshot_blockhash)) {
+            // Blocks at or below an AssumeUTXO snapshot base may not exist on disk yet;
+            // the background IBD chainstate builds the full pre-snapshot rescue index in
+            // datadir/rescue, and post-validation cleanup replays blocks above snap_base.
+            min_height = std::max(min_height, snap_base->nHeight + 1);
+        }
+    }
+    const int first_height = std::max(min_height, start_index ? start_index->nHeight + 1 : min_height);
     if (first_height > tip->nHeight) {
         return m_rescue_db->SetBestBlock(tip->GetBlockHash());
     }
@@ -5963,6 +5972,10 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
             return util::Error{Untranslated("A forked headers-chain with more work than the chain with the snapshot base block header exists. Please proceed to sync without AssumeUtxo.")};
         }
 
+        if (m_options.chainparams.GetConsensus().IsBreakGlassActive(snapshot_start_block->nHeight)) {
+            return util::Error{Untranslated("Can't activate a UTXO snapshot while emergency break-glass rescue is active")};
+        }
+
         auto mempool{m_active_chainstate->GetMempool()};
         if (mempool && mempool->size() > 0) {
             return util::Error{Untranslated("Can't activate a snapshot when mempool not empty")};
@@ -6024,6 +6037,10 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
             // DestroyDB() (in DeleteCoinsDBFromDisk()) will fail. See `leveldb::~DBImpl()`.
             // Destructing the chainstate (and so resetting the coinsviews object) does this.
             snapshot_chainstate.reset();
+            fs::path rescue_snap_name{"rescue"};
+            rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+            std::error_code rescue_ec;
+            fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
             bool removed = DeleteCoinsDBFromDisk(*snapshot_datadir, /*is_snapshot=*/true);
             if (!removed) {
                 GetNotifications().fatalError(strprintf(_("Failed to remove snapshot chainstate dir (%s). "
@@ -6640,6 +6657,10 @@ bool ChainstateManager::DeleteSnapshotChainstate()
     m_active_chainstate = m_ibd_chainstate.get();
     m_active_chainstate->m_mempool = m_snapshot_chainstate->m_mempool;
     m_snapshot_chainstate.reset();
+    fs::path rescue_snap_name{"rescue"};
+    rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+    std::error_code rescue_ec;
+    fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
     return true;
 }
 
@@ -6748,6 +6769,13 @@ bool ChainstateManager::ValidatedSnapshotCleanup()
         LogPrintf("[snapshot] deleted background chainstate directory (%s)\n",
                   fs::PathToString(ibd_chainstate_path));
     }
+    // Keep datadir/rescue (verified by background IBD through snapshot base) so the
+    // subsequent SyncRescueDB() replays only post-snapshot blocks onto it; drop the
+    // temporary snapshot-only rescue_snapshot directory.
+    fs::path rescue_snap_name{"rescue"};
+    rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+    std::error_code rescue_ec;
+    fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
     return true;
 }
 
