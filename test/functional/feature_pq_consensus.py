@@ -21,7 +21,6 @@ from test_framework.messages import (
     CTxIn,
     CTxInWitness,
     CTxOut,
-    from_hex,
     tx_from_hex,
 )
 from test_framework.script import (
@@ -56,7 +55,6 @@ def mine_custom_block(node, txs, ntime_offset=1):
         cb,
         ntime=max(tip_hdr["time"] + ntime_offset, int(time.time())),
         txlist=txs,
-        version=0x20000000,
     )
     add_witness_commitment(blk)
     blk.solve()

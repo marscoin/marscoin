@@ -47,7 +47,8 @@ def make_multisig_challenge(m_op, pk1, pk2):
 
 def build_signed_signet_block(prev_hash_hex, height, ntime, challenge, signing_key):
     cb = create_coinbase(height)
-    block = create_block(int(prev_hash_hex, 16), cb, ntime=ntime, nbits=SIGNET_NBITS, version=0x20000000)
+    block = create_block(int(prev_hash_hex, 16), cb, ntime=ntime)
+    block.nBits = SIGNET_NBITS
     add_witness_commitment(block)
 
     # BIP325 virtual to_spend / to_sign transactions (commit header + stripped merkle root)
