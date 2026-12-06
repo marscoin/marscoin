@@ -107,13 +107,13 @@ flowchart TD
 | **WO-008** | ✅ | MQ-14 | Table-driven `ParamSetInfo` (`0x01`), untagged hash & P2SH-v2 | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
 | **WO-009** | ✅ | — | Clean up `SCRIPT_VERIFY_WITNESS_V2` policy flags & comments | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
 | **WO-010** | ✅ | MQ-53 | Mainnet BIP30/34 scan (`3,602,190` blks) & re-enablement at `H_pq` | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
-| **WO-011** | 🟡 | MQ-52 | `std::fabs` merged; multi-arch DGW v2 header replay pending | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
+| **WO-011** | ✅ | MQ-52 | Pure-integer `DarkGravityWave2` (`5,999/5,999` mainnet match) + `std::fabs` | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
 | **WO-012** | ✅ | MQ-36/38 | Finalize & merge PR #70 (`doc/quantum-emergency-rescue-v1.md`) | 1B · Rescue | `marscoin` | WO-001 | `H_r` |
 | **WO-013** | ✅ | MQ-36 | Implement Rescue commitment index (`H_r`, `E=63,000`) + undo | 1B · Rescue | `marscoin` | WO-012 | `H_r` |
 | **WO-014** | ✅ | MQ-36/37/38 | Implement Rescue reveals (`0x01/02/03`) & break-glass (`H_bg=0`) | 1B · Rescue | `marscoin` | WO-013 | `H_r` |
 | **WO-015** | ✅ | MQ-38 | Rescue wallet RPCs, runbook, stateless aggregator & staging dry run | 1B · Rescue | `marscoin` | WO-014 | `H_r` |
 | **WO-016** | ✅ | MQ-24a | Force P2WPQH change whenever any spent input is PQ | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
-| **WO-017** | 🟡 | MQ-24b | RPCs (`26s` pass) + Qt banner & dialog implemented; Qt5 CI link verify pending | 1C · Wallet | `marscoin` | WO-016 | `H_pq` |
+| **WO-017** | ✅ | MQ-24b | Shared migration helper + RPCs (`26s`) + Qt5 banner & dialog (Linux & macOS CI green) | 1C · Wallet | `marscoin` | WO-016 | `H_pq` |
 | **WO-018** | ✅ | MQ-11/24 | Add `MARSPQ` PSBT signing (single-sig + 3-of-5 `P2WPQMS` ready) | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
 | **WO-019** | ✅ | MQ-23 | Descriptor-only new PQ keys, RAM cache, keypool cap & benchmark | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
 | **WO-020** | ✅ | MQ-25 | Script/unit tests, RandomX fault-injection test & ASan/UBSan fuzzers | 1D · Verify | `marscoin` | WO-008, WO-009, WO-014 | `H_pq` |
@@ -758,6 +758,6 @@ flowchart TD
 
 Non-blocking items captured during `v29.0` planning for Phase 6 (`v30.0+`) evaluation once Stage 1/2 consensus upgrades ship:
 
-- **Qt6 desktop GUI migration:** Current Marscoin Core (`v28`/`v29.0` autotools base) targets Qt 5 only (`build-aux/m4/bitcoin_qt.m4` has no Qt 6 macros). Upgrading to **Qt 6** brings active upstream security support, cleaner macOS Apple Silicon / HiDPI / dark-mode rendering, and avoids Homebrew's deprecated `qt@5` formula — best done as part of an upstream Bitcoin Core CMake + Qt 6 rebase in `v30.0` rather than a risky hand-port ahead of the pre-Jan 1 soft fork.
+- **Qt6 desktop GUI migration:** Current Marscoin Core (`v28`/`v29.0` autotools base) targets Qt 5 only (`build-aux/m4/bitcoin_qt.m4` has no Qt 6 macros). Upgrading to **Qt 6** brings active upstream security support, cleaner macOS Apple Silicon / HiDPI / dark-mode rendering, and avoids Homebrew's deprecated `qt@5` formula (scheduled for disablement **2027-05-19**) — best done as part of an upstream Bitcoin Core CMake + Qt 6 rebase in `v30.0` rather than a risky hand-port ahead of the pre-Jan 1 soft fork.
 - **Native atomic swaps in `marscoin-qt` (and later `electrum-mars`):** Built-in UI/RPC flow for non-custodial cross-chain swaps (e.g., `MARS ↔ BTC/LTC` hash-based HTLCs; compatible with pure-hash PQ security once `P2WPQSH` / `WO-047` lands). Keep swap protocol logic cleanly separated from consensus (`marscoind` stays lean; optional wallet tab/plugin in `electrum-mars`).
 - **Native civic voting in `marscoin-qt` (and later `electrum-mars`):** Direct desktop wallet integration with `-civicindex=1` (`WO-045`) and asynchronous hash-based STARK anonymous voting (`WO-046`) so Martian Republic citizens can browse active proposals, manage citizenship commitments, and cast offline-capable secret ballots without relying on a centralized web server or interactive CoinShuffle.

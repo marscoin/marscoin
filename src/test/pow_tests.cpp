@@ -7,11 +7,13 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <chainparamsbase.h>
+#include <crypto/common.h>
 #include <pow.h>
 #include <randomx_profile.h>
 #ifdef ENABLE_RANDOMX_VENDOR
 #include <randomx_wrapper.h>
 #endif
+#include <test/data/mainnet_dgw2_119850_126000.raw.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/chaintype.h>
@@ -647,5 +649,71 @@ BOOST_AUTO_TEST_CASE(RandomX_injected_failure_fails_closed)
     BOOST_CHECK(CheckProofOfWorkWithKey(hdr, hdr.nBits, key_b, cp, PowHashCache::VALIDATION));
 }
 #endif
+
+/* Mainnet heights 120000..125998 use DarkGravityWave2 (WO-011 / MQ-52).
+ * Verify our pure-integer implementation matches every single mainnet nBits
+ * bit-for-bit across all 5,999 blocks — including the 9 heights where legacy
+ * 53-bit long double (arm64 macOS / Windows x64) previously diverged from
+ * 80-bit x86-64 Linux and 128-bit arm64 Linux — plus extreme clamp safety. */
+BOOST_AUTO_TEST_CASE(dgw2_mainnet_determinism)
+{
+    const Consensus::Params params{CreateChainParams(*m_node.args, ChainType::MAIN)->GetConsensus()};
+    BOOST_REQUIRE_GE(sizeof(mainnet_dgw2_119850_126000_raw), 8U);
+    const uint32_t start_height = ReadLE32(mainnet_dgw2_119850_126000_raw);
+    const uint32_t count = ReadLE32(mainnet_dgw2_119850_126000_raw + 4);
+    BOOST_REQUIRE_EQUAL(start_height, 119850U);
+    BOOST_REQUIRE_EQUAL(count, 6151U);
+    BOOST_REQUIRE_EQUAL(sizeof(mainnet_dgw2_119850_126000_raw), size_t{8} + size_t{count} * 8U);
+
+    std::vector<CBlockIndex> chain(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char* p = mainnet_dgw2_119850_126000_raw + 8 + i * 8;
+        chain[i].pprev = i ? &chain[i - 1] : nullptr;
+        chain[i].nHeight = static_cast<int>(start_height + i);
+        chain[i].nTime = ReadLE32(p);
+        chain[i].nBits = ReadLE32(p + 4);
+    }
+
+    // All 5,999 DGW v2 blocks (120000..125998) must match mainnet nBits exactly.
+    uint32_t checked{0};
+    for (int h = 120000; h <= 125998; ++h) {
+        const size_t idx = static_cast<size_t>(h - static_cast<int>(start_height));
+        const uint32_t got = GetNextWorkRequired(&chain[idx - 1], nullptr, params);
+        BOOST_REQUIRE_MESSAGE(
+            got == chain[idx].nBits,
+            strprintf("DGW v2 mismatch at height %d: got 0x%08x, expected 0x%08x", h, got, chain[idx].nBits));
+        ++checked;
+    }
+    BOOST_CHECK_EQUAL(checked, 5999U);
+
+    // Explicitly pin the 9 heights where legacy 53-bit long double diverged.
+    constexpr std::pair<int, uint32_t> LEGACY_53BIT_DIVERGENT[] = {
+        {120624, 0x1d0435acU},
+        {120966, 0x1d02e3c6U},
+        {121457, 0x1d05cffdU},
+        {122357, 0x1d04054aU},
+        {123700, 0x1d0df4b7U},
+        {123957, 0x1d0ca13eU},
+        {124551, 0x1d04e5f2U},
+        {125362, 0x1c5c6ad7U},
+        {125377, 0x1d008bc9U},
+    };
+    for (const auto& [h, expected] : LEGACY_53BIT_DIVERGENT) {
+        const size_t idx = static_cast<size_t>(h - static_cast<int>(start_height));
+        BOOST_CHECK_EQUAL(GetNextWorkRequired(&chain[idx - 1], nullptr, params), expected);
+    }
+
+    // Extreme timestamp safety (negative / zero / huge delta) must clamp cleanly without overflow.
+    {
+        RetargetChain fast{120000, 145, START_TIME, 1, TEST_BITS};
+        BOOST_CHECK_EQUAL(GetNextWorkRequired(&fast.Tip(), nullptr, params), Compact(Target(TEST_BITS) / 3));
+
+        RetargetChain slow{120000, 145, START_TIME, 10000, TEST_BITS};
+        BOOST_CHECK_EQUAL(GetNextWorkRequired(&slow.Tip(), nullptr, params), Compact(Target(TEST_BITS) * 3));
+
+        RetargetChain backwards{120000, 145, START_TIME + 100000, -100, TEST_BITS};
+        BOOST_CHECK_EQUAL(GetNextWorkRequired(&backwards.Tip(), nullptr, params), Compact(Target(TEST_BITS) / 3));
+    }
+}
 
 BOOST_AUTO_TEST_SUITE_END()

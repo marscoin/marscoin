@@ -41,6 +41,121 @@ RandomXCacheState g_randomx_cache;
 RandomXCacheState g_randomx_mining_cache;
 #endif
 
+struct Binary53 {
+    uint64_t mantissa{0}; // Normalized: 2^52 <= mantissa < 2^53
+    int exp{0};           // Exact value is mantissa * 2^exp
+};
+
+//! Round exact positive rational (num / den) * 2^extra_pow2 to IEEE-754 binary64
+//! (53-bit significand, round-to-nearest ties-to-even) using pure unsigned integer
+//! arithmetic (no float/double/long double; zero platform or compiler variance).
+Binary53 RoundRatioToBinary53(const arith_uint256& num, const arith_uint256& den, int extra_pow2 = 0)
+{
+    assert(num > 0 && den > 0);
+    int e = static_cast<int>(num.bits()) - static_cast<int>(den.bits());
+    if (e >= 0) {
+        if (num < (den << e)) --e;
+    } else {
+        if ((num << (-e)) < den) --e;
+    }
+
+    int shift = e - 52;
+    arith_uint256 dividend;
+    arith_uint256 divisor;
+    if (shift >= 0) {
+        dividend = num;
+        divisor = den << shift;
+    } else {
+        dividend = num << (-shift);
+        divisor = den;
+    }
+
+    arith_uint256 q = dividend;
+    q /= divisor;
+    const arith_uint256 r = dividend - (q * divisor);
+    const arith_uint256 twice_r = r << 1;
+    if (twice_r > divisor || (twice_r == divisor && (q.GetLow64() & 1U) != 0U)) {
+        ++q;
+        if (q.GetLow64() == (uint64_t{1} << 53)) {
+            q >>= 1;
+            ++shift;
+        }
+    }
+    return Binary53{q.GetLow64(), shift + extra_pow2};
+}
+
+//! Pure-integer replacement for DarkGravityWave2's historical long-double/double
+//! timespan calculation (WO-011 / MQ-52). Eliminates the 9-block divergence observed
+//! when sizeof(long double) == 8 (arm64 macOS / Windows x64) vs 80-bit x86-64 Linux
+//! and 128-bit arm64 Linux; matches all 5,999 mainnet blocks 120000..125998 bit-for-bit.
+int64_t ComputeDGW2ActualTimespan(int64_t count_blocks, int64_t target_spacing,
+                                  int64_t block_time_avg, int64_t block_time_sum2,
+                                  int64_t block_time_count2)
+{
+    assert(count_blocks > 0 && count_blocks <= 140);
+    assert(target_spacing == 123);
+    assert(block_time_count2 > 0 && block_time_count2 <= 140);
+
+    const int64_t target_timespan = count_blocks * target_spacing;
+    const int64_t min_timespan = target_timespan / 3; // Exact: 123 == 3 * 41
+    const int64_t max_timespan = target_timespan * 3;
+
+    // Exact IEEE-754 binary64 values of literals 0.7 and 0.3 scaled by 2^54:
+    //   double(0.7) = 3152519739159347 / 2^52 = 12610078956637388 / 2^54
+    //   double(0.3) = 5404319552844595 / 2^54
+    constexpr uint64_t C07_SCALED{12610078956637388ULL};
+    constexpr uint64_t C03_SCALED{5404319552844595ULL};
+
+    auto abs_u64 = [](int64_t v) -> uint64_t {
+        return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    };
+
+    arith_uint256 pos{0}, neg{0};
+    const arith_uint256 term1 = arith_uint256{C07_SCALED} * arith_uint256{abs_u64(block_time_avg)} *
+                                arith_uint256{static_cast<uint64_t>(block_time_count2)};
+    if (block_time_avg >= 0) pos += term1; else neg += term1;
+    const arith_uint256 term2 = arith_uint256{C03_SCALED} * arith_uint256{abs_u64(block_time_sum2)};
+    if (block_time_sum2 >= 0) pos += term2; else neg += term2;
+
+    if (pos <= neg) {
+        return min_timespan;
+    }
+    const arith_uint256 num_sa = pos - neg;
+    const arith_uint256 den_sa = arith_uint256{static_cast<uint64_t>(block_time_count2)} << 54;
+
+    // Early bounds guarantee all subsequent intermediate values fit well within 128 bits.
+    if (num_sa <= den_sa) {
+        return min_timespan;
+    }
+    if (num_sa >= den_sa * arith_uint256{370}) {
+        return max_timespan;
+    }
+
+    const Binary53 smart_avg = RoundRatioToBinary53(num_sa, den_sa);
+    const Binary53 shift = RoundRatioToBinary53(
+        arith_uint256{static_cast<uint64_t>(target_spacing)},
+        arith_uint256{smart_avg.mantissa},
+        -smart_avg.exp);
+    const Binary53 f_actual = RoundRatioToBinary53(
+        arith_uint256{static_cast<uint64_t>(target_timespan)},
+        arith_uint256{shift.mantissa},
+        -shift.exp);
+
+    int64_t actual_timespan{0};
+    if (f_actual.exp >= 0) {
+        if (f_actual.exp >= 10) {
+            return max_timespan;
+        }
+        actual_timespan = static_cast<int64_t>(f_actual.mantissa << f_actual.exp);
+    } else if (f_actual.exp > -64) {
+        actual_timespan = static_cast<int64_t>(f_actual.mantissa >> (-f_actual.exp));
+    }
+
+    if (actual_timespan < min_timespan) return min_timespan;
+    if (actual_timespan > max_timespan) return max_timespan;
+    return actual_timespan;
+}
+
 } // namespace
 
 unsigned int DarkGravityWave2(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params) {
@@ -100,19 +215,9 @@ unsigned int DarkGravityWave2(const CBlockIndex* pindexLast, const CBlockHeader 
 
     CBigNum bnNew(PastDifficultyAverage);
     if (nBlockTimeCount != 0 && nBlockTimeCount2 != 0) {
-            double SmartAverage = ((((long double)nBlockTimeAverage)*0.7)+(((long double)nBlockTimeSum2 / (long double)nBlockTimeCount2)*0.3));
-            if(SmartAverage < 1) SmartAverage = 1;
-            double Shift = nTargetSpacing/SmartAverage;
-            double fActualTimespan = ((long double)CountBlocks*(double)nTargetSpacing)/Shift;
-            double fTargetTimespan = ((long double)CountBlocks*(double)nTargetSpacing);
-
-            if (fActualTimespan < fTargetTimespan/3)
-                fActualTimespan = fTargetTimespan/3;
-            if (fActualTimespan > fTargetTimespan*3)
-                fActualTimespan = fTargetTimespan*3;
-
-            int64_t nActualTimespan = fActualTimespan;
-            int64_t nTargetTimespan = fTargetTimespan;
+            const int64_t nTargetTimespan = CountBlocks * nTargetSpacing;
+            const int64_t nActualTimespan = ComputeDGW2ActualTimespan(
+                CountBlocks, nTargetSpacing, nBlockTimeAverage, nBlockTimeSum2, nBlockTimeCount2);
 
             // Retarget
             bnNew *= nActualTimespan;
