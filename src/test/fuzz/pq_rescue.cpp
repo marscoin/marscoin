@@ -132,7 +132,7 @@ FUZZ_TARGET(pq_rescue, .init = initialize_pq_rescue)
     auto lookup_aid = [&](const uint256& aid) -> std::optional<rescue::RescueAidState> {
         if (aid != known_aid) return std::nullopt;
         rescue::RescueAidState st;
-        st.commitments.push_back(rescue::RescueCommitment{50, known_sdp});
+        st.commitments.push_back(rescue::RescueCommitment{50, 0, 0, known_sdp});
         return st;
     };
     std::map<uint256, uint32_t> newly_consumed;
