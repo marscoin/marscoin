@@ -63,8 +63,9 @@ jobs:
             LDFLAGS="-L$(brew --prefix openssl@3)/lib" \
             ./autogen.sh
             PATH="$(brew --prefix qt@5)/bin:$PATH" \
-            CPPFLAGS="-I$(brew --prefix openssl@3)/include" \
-            LDFLAGS="-L$(brew --prefix openssl@3)/lib" \
+            PKG_CONFIG_PATH="$(brew --prefix qt@5)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+            CPPFLAGS="-I$(brew --prefix openssl@3)/include -I$(brew --prefix qt@5)/include" \
+            LDFLAGS="-L$(brew --prefix openssl@3)/lib -L$(brew --prefix qt@5)/lib" \
             ./configure --with-gui=${{ matrix.gui }} --disable-tests --disable-bench
           else
             ./autogen.sh

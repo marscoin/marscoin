@@ -402,13 +402,15 @@ def run_pq_block_benchmark(
         # --- Sub-test A1: Single-threaded SLH-DSA wallet signing scaling (1 / 10 / 49 inputs) ---
         root_rpc.createwallet("scale", False, False, "", False, True, False)
         scale_rpc = node0.rpc("scale")
-        scale_addrs = [scale_rpc.getnewpqaddress("s")["address"] for _ in range(5)]
+        scale_addrs = [scale_rpc.getnewpqaddress("s")["address"] for _ in range(inputs_per_tx)]
         scale_dest = scale_rpc.getnewpqaddress("d")["address"]
         utxo_val = Decimal("0.01000000")
 
         for count in (1, 10, inputs_per_tx):
-            # Fund `count` distinct confirmed P2WPQH UTXOs
-            outputs: list[dict[str, Any]] = [{scale_addrs[i % len(scale_addrs)]: utxo_val} for i in range(count)]
+            # Fund `count` distinct confirmed P2WPQH UTXOs (distinct addresses per tx)
+            cur_addrs = scale_addrs[:count]
+            cur_addr_set = set(cur_addrs)
+            outputs: list[dict[str, Any]] = [{addr: utxo_val} for addr in cur_addrs]
             raw_fund = miner.createrawtransaction([], outputs)
             funded = miner.fundrawtransaction(raw_fund, {"fee_rate": 1, "change_type": "bech32"})
             signed_fund = miner.signrawtransactionwithwallet(funded["hex"])
@@ -421,7 +423,7 @@ def run_pq_block_benchmark(
             ins = []
             in_sum = Decimal(0)
             for vout in ftx["vout"]:
-                if vout["scriptPubKey"].get("address") in scale_addrs:
+                if vout["scriptPubKey"].get("address") in cur_addr_set:
                     ins.append({"txid": ftxid, "vout": vout["n"]})
                     in_sum += Decimal(str(vout["value"]))
             assert len(ins) == count, f"expected {count} UTXOs, got {len(ins)}"
@@ -458,9 +460,17 @@ def run_pq_block_benchmark(
         worker_dests: dict[str, str] = {}
         for wname in worker_names:
             root_rpc.createwallet(wname, False, False, "", False, True, False)
-            wrpc = node0.rpc(wname)
-            worker_addrs[wname] = [wrpc.getnewpqaddress("in")["address"] for _ in range(5)]
-            worker_dests[wname] = wrpc.getnewpqaddress("out")["address"]
+
+        def init_worker_addrs(wname: str) -> tuple[str, list[str], str]:
+            wrpc = node0.rpc(wname, timeout=600)
+            addrs = [wrpc.getnewpqaddress("in")["address"] for _ in range(inputs_per_tx)]
+            dest = wrpc.getnewpqaddress("out")["address"]
+            return wname, addrs, dest
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            for wname, addrs, dest in pool.map(init_worker_addrs, worker_names):
+                worker_addrs[wname] = addrs
+                worker_dests[wname] = dest
 
         # Assign each (block_idx, tx_idx) a worker wallet and fund its `inputs_per_tx` UTXOs
         jobs: list[tuple[int, int, str, list[dict[str, Any]], Decimal]] = []
@@ -519,8 +529,10 @@ def run_pq_block_benchmark(
         )
         node0.start()
         root_rpc = node0.rpc()
+        loaded_wallets = set(root_rpc.listwallets())
         for wname in ["miner", *worker_names]:
-            root_rpc.loadwallet(wname)
+            if wname not in loaded_wallets:
+                root_rpc.loadwallet(wname)
 
         # --- Sub-test A3: Parallel SLH-DSA signing across worker wallets ---
         def sign_one(job: tuple[int, int, str, list[dict[str, Any]], Decimal]) -> tuple[int, int, str, float]:
