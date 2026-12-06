@@ -621,6 +621,13 @@ BOOST_AUTO_TEST_CASE(RandomX_injected_failure_fails_closed)
         BOOST_CHECK(!randomx::HashOnce(bad, sample, out, err));
     }
 
+    // Find a valid nonce under trivial target 0x207fffff (~50% pass per try) so fault
+    // injection proves a genuinely valid header is rejected fail-closed.
+    while (!CheckProofOfWorkWithKey(hdr, hdr.nBits, key_b, cp, PowHashCache::VALIDATION)) {
+        ++hdr.nNonce;
+        BOOST_REQUIRE_LT(hdr.nNonce, 64U);
+    }
+
     // Injected InitCache failure MUST fail closed (std::nullopt + false PoW).
     randomx::SetFailureInjectionForTesting(/*fail_init=*/true, /*fail_hash=*/false);
     BOOST_CHECK(!GetRandomXHash(hdr, key_a, PowHashCache::VALIDATION).has_value());

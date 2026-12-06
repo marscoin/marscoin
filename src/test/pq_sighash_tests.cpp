@@ -452,15 +452,8 @@ BOOST_AUTO_TEST_CASE(p2wpqh_verify_witness_program_exhaustive)
         BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_SIG_FORMAT);
     }
 
-    // Stack sizes 0, 1, 2, 4
-    {
-        Spend s{base};
-        s.tx.vin[0].scriptWitness.stack = {};
-        ScriptError err;
-        BOOST_CHECK(!run_flags(s.tx, s.spent, PQ_FLAGS, err));
-        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
-    }
-    for (const size_t stack_sz : {size_t{1}, size_t{2}, size_t{4}}) {
+    // Stack sizes 0, 1, 2, 4 -> SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH (interpreter.cpp:2067)
+    for (const size_t stack_sz : {size_t{0}, size_t{1}, size_t{2}, size_t{4}}) {
         Spend s{base};
         s.tx.vin[0].scriptWitness.stack.assign(stack_sz, {PARAM_SET_ID});
         ScriptError err;

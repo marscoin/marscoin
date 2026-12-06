@@ -497,6 +497,7 @@ public:
         consensus.nPowTargetTimespan = 3.5 * 24 * 60 * 60;
         consensus.nPowTargetSpacing = 2.5 * 60;
         consensus.nASERTHalfLife = 2 * 60 * 60;
+        consensus.fPowAlwaysAsert = true;
         consensus.fPowAllowMinDifficultyBlocks = false;
         consensus.enforce_BIP94 = false;
         consensus.fPowNoRetargeting = false;
