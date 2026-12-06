@@ -402,8 +402,8 @@ def run_pq_block_benchmark(
         # --- Sub-test A1: Single-threaded SLH-DSA wallet signing scaling (1 / 10 / 49 inputs) ---
         root_rpc.createwallet("scale", False, False, "", False, True, False)
         scale_rpc = node0.rpc("scale")
-        scale_addrs = [scale_rpc.getnewaddress("s", "bech32pq") for _ in range(5)]
-        scale_dest = scale_rpc.getnewaddress("d", "bech32pq")
+        scale_addrs = [scale_rpc.getnewaddress("s", "bech32-pq") for _ in range(5)]
+        scale_dest = scale_rpc.getnewaddress("d", "bech32-pq")
         utxo_val = Decimal("0.01000000")
 
         for count in (1, 10, inputs_per_tx):
@@ -459,8 +459,8 @@ def run_pq_block_benchmark(
         for wname in worker_names:
             root_rpc.createwallet(wname, False, False, "", False, True, False)
             wrpc = node0.rpc(wname)
-            worker_addrs[wname] = [wrpc.getnewaddress("in", "bech32pq") for _ in range(5)]
-            worker_dests[wname] = wrpc.getnewaddress("out", "bech32pq")
+            worker_addrs[wname] = [wrpc.getnewaddress("in", "bech32-pq") for _ in range(5)]
+            worker_dests[wname] = wrpc.getnewaddress("out", "bech32-pq")
 
         # Assign each (block_idx, tx_idx) a worker wallet and fund its `inputs_per_tx` UTXOs
         jobs: list[tuple[int, int, str, list[dict[str, Any]], Decimal]] = []

@@ -24,7 +24,7 @@ jobs:
           - os: macos-15-intel
             target: macos-x86_64
             gui: "yes"
-          - os: macos-14
+          - os: macos-15
             target: macos-arm64
             gui: "yes"
 

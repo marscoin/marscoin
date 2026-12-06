@@ -552,9 +552,12 @@ class AssumeutxoTest(BitcoinTestFramework):
         n1.wait_until_stopped(timeout=5)
 
         self.log.info("Checking that blocks are segmented on disk")
+        # Marscoin's cached regtest blocks 0..199 exceed the 64 KiB -fastprune limit (~95 KiB),
+        # so the stale normal block at height 204 rolls NORMAL onto 00001 and ASSUMED uses 00002.
         assert self.has_blockfile(n1, "00000"), "normal blockfile missing"
-        assert self.has_blockfile(n1, "00001"), "assumed blockfile missing"
-        assert not self.has_blockfile(n1, "00002"), "too many blockfiles"
+        assert self.has_blockfile(n1, "00001"), "normal spillover blockfile missing"
+        assert self.has_blockfile(n1, "00002"), "assumed blockfile missing"
+        assert not self.has_blockfile(n1, "00003"), "too many blockfiles"
 
         self.log.info("Restarted node before snapshot validation completed, reloading...")
         self.restart_node(1, extra_args=self.extra_args[1])

@@ -116,7 +116,7 @@ jobs:
 
   macos-arm64-gui-build:
     name: macOS ARM64 GUI Build
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 75
 
     steps:
@@ -228,6 +228,12 @@ jobs:
             feature_rbf.py \
             feature_versionbits_warning.py \
             feature_notifications.py \
+            feature_init.py \
+            feature_config_args.py \
+            feature_addrman.py \
+            p2p_dos_header_tree.py \
+            feature_assumeutxo.py \
+            wallet_assumeutxo.py \
             rpc_validateaddress.py \
             rpc_blockchain.py \
             rpc_psbt.py \
