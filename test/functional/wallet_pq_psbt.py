@@ -112,10 +112,16 @@ class WalletPQPSBTTest(BitcoinTestFramework):
             [{"txid": ua["txid"], "vout": ua["vout"]}, {"txid": ub["txid"], "vout": ub["vout"]}],
             [{dest_joint: Decimal("5.99")}],
         )
-        # Missing UTXO test: before utxoupdatepsbt, Alice MUST refuse to sign!
-        # Attach only Alice's UTXO via walletprocesspsbt without Bob's UTXO:
-        no_bob = wa.walletprocesspsbt(joint_psbt, True, "DEFAULT", True, False)
+        # Missing UTXO test: when another input's UTXO is genuinely unknown to the signer,
+        # SignatureHashPQ requires all spent outputs so Alice MUST refuse to sign!
+        # (Note: Alice knows ub["txid"] above because she sent it to Bob, so use an unseen outpoint.)
+        missing_psbt = node.createpsbt(
+            [{"txid": ua["txid"], "vout": ua["vout"]}, {"txid": "11" * 32, "vout": 0}],
+            [{dest_joint: Decimal("0.99")}],
+        )
+        no_bob = wa.walletprocesspsbt(missing_psbt, True, "DEFAULT", True, False)
         dec_nb = node.decodepsbt(no_bob["psbt"])
+        assert "witness_utxo" not in dec_nb["inputs"][1], dec_nb["inputs"][1]
         assert not any(
             p["identifier"] == MARSPQ_HEX and p["subtype"] == 2
             for p in dec_nb["inputs"][0].get("proprietary", [])
