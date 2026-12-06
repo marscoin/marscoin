@@ -252,8 +252,9 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
         self.generatetoaddress(n0, 1, legacy_miner)
         self.sync_blocks()
 
+        fan_addr_set = set(fan_addrs)
         fan_utxos = sorted(
-            [u for u in w.listunspent() if u["txid"] == fan_txid and u["address"].startswith("bcrt1z")],
+            [u for u in w.listunspent() if u["txid"] == fan_txid and u["address"] in fan_addr_set],
             key=lambda u: u["vout"],
         )
         assert_equal(len(fan_utxos), 50)
@@ -322,7 +323,7 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
                 bf = w.signrawtransactionwithwallet(w.fundrawtransaction(w.createrawtransaction([], bo))["hex"])
                 btid = n0.sendrawtransaction(bf["hex"])
                 self.generatetoaddress(n0, 1, legacy_miner)
-                bus = [u for u in w.listunspent() if u["txid"] == btid and u["address"].startswith("bcrt1z")]
+                bus = [u for u in w.listunspent() if u["txid"] == btid and u["amount"] == Decimal("0.05")]
                 bs = w.signrawtransactionwithwallet(
                     w.createrawtransaction([{"txid": u["txid"], "vout": u["vout"]} for u in bus], {consol_dest: Decimal("2.4")})
                 )
