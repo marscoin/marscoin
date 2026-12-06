@@ -1555,10 +1555,9 @@ Audit, 2026-10-09 (read-only, project wallet and service repositories):
    address by default (`use_change=False` for imported wallets).
    `get_receiving_address` falls back to an already-used address.
    - Fix: sweep imported keys into an HD wallet, or default `use_change` on.
-4. **MarsWallet and ByteWallet change handling:** `getChangeAddressAsync` is
+4. **MarsWallet change handling:** `getChangeAddressAsync` is
    unimplemented, with fallbacks to a stale change index or change index 0.
-   Swaps in ByteWallet use a cached address.
-   - Fix: ship the existing change-address fix and port it to ByteWallet.
+   - Fix: ship the existing change-address fix in `MarsWallet`.
 5. **Cross-chain key reuse:** the mobile wallets and Electrum's BIP39 option
    use coin type 2, which is Litecoin's SLIP-44 number. The same seed yields
    the same keys on Litecoin, so a key revealed there also exposes the

@@ -95,57 +95,59 @@ flowchart TD
 > - `WO-002`, `WO-003`, `WO-004`, `WO-005`, `WO-006`, `WO-031`, `WO-032`, `WO-043`, `WO-044` can start **immediately in parallel**.
 > - `WO-001` (local full merge) runs locally right away; once complete, **Phase 1A**, **Phase 1B**, **Phase 1C**, and **Phase 3 code development (`WO-033`–`WO-036`)** can all run in parallel worktrees inside the unified `v29.0` codebase.
 
-| WO | Legacy ID | Title | Phase | Target Repo | Depends On | Release Gate |
-| --- | --- | --- | --- | --- | --- | --- |
-| **WO-001** | — | Merge `origin/28.x` + `feature/quantum-upgrade` + docs onto `release/v29.0` | 0 · Immediate | `marscoin` | — | Pre-Jan 1 |
-| **WO-002** | MQ-50a | Fix address reuse in `MarsWallet` (`getChangeAddressAsync`) | 0 · Immediate | `MarsWallet` | — | Immediate |
-| **WO-003** | MQ-50b | Decouple savings/change off Martian Republic civic address | 0 · Immediate | `martianrepublic`, `MarsWallet` | — | Immediate |
-| **WO-004** | MQ-50c | Eliminate fixed donation addresses & Electrum imported defaults | 0 · Immediate | `electrum-mars`, website | — | Immediate |
-| **WO-005** | MQ-50d | Re-run mainnet exposure census & top-holder outreach | 0 · Immediate | `marscoin` | — | Immediate |
-| **WO-006** | MQ-44 | Update explorer Marsqnet copy, live SLH-DSA tx link & v1 note | 0 · Immediate | explorer, website | — | Immediate |
-| **WO-007** | MQ-32 | Publish locked `v29.0` unbundled roadmap & crypto policy | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
-| **WO-008** | MQ-14 | Table-driven `ParamSetInfo` (`0x01`), untagged hash & P2SH-v2 | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
-| **WO-009** | — | Clean up `SCRIPT_VERIFY_WITNESS_V2` policy flags & comments | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
-| **WO-010** | MQ-53 | Mainnet BIP30/34 scan & re-enablement at `H_pq` | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
-| **WO-011** | MQ-52 | Verify DGW v2 float determinism on arm64 Linux + `std::fabs` | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
-| **WO-012** | MQ-36/38 | Finalize & merge PR #70 (`doc/quantum-emergency-rescue-v1.md`) | 1B · Rescue | `marscoin` | WO-001 | `H_r` |
-| **WO-013** | MQ-36 | Implement Rescue commitment index (`H_r`, `E=63,000`) + undo | 1B · Rescue | `marscoin` | WO-012 | `H_r` |
-| **WO-014** | MQ-36/37/38 | Implement Rescue reveals (`0x01/02/03`) & break-glass (`H_bg=0`) | 1B · Rescue | `marscoin` | WO-013 | `H_r` |
-| **WO-015** | MQ-38 | Rescue wallet RPCs, runbook, stateless aggregator & dry run | 1B · Rescue | `marscoin` | WO-014 | `H_r` |
-| **WO-016** | MQ-24a | Force P2WPQH change whenever any spent input is PQ | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
-| **WO-017** | MQ-24b | Real `getquantummigrationstatus` + batched `migratetopq` RPC + Qt | 1C · Wallet | `marscoin` | WO-016 | `H_pq` |
-| **WO-018** | MQ-11/24 | Add `MARSPQ` PSBT signing (single-sig + 3-of-5 `P2WPQMS` ready) | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
-| **WO-019** | MQ-23 | Descriptor-only new PQ keys + in-memory cache for old keys | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
-| **WO-020** | MQ-25 | Script/unit tests, RandomX failure test & `pq_witness` fuzzer | 1D · Verify | `marscoin` | WO-008, WO-009, WO-014 | `H_pq` |
-| **WO-021** | MQ-26 | Dedicated PQ + Rescue functional tests & inherited suite fixes | 1D · Verify | `marscoin` | WO-015, WO-017, WO-018 | `H_pq` |
-| **WO-022** | MQ-49 | Mine valid Marscoin Scrypt Signet genesis | 1D · Verify | `marscoin` | WO-001 | `H_pq` |
-| **WO-023** | MQ-27 | Green CI gates, reproducible cross-platform builds & tag policy | 1D · Verify | `marscoin` | WO-020, WO-021, WO-022 | `H_pq` |
-| **WO-024** | MQ-28 | Full-block 4M PQ stress test & IBD benchmarks (sets ABWL cap) | 1D · Verify | `marscoin` | WO-023 | `H_pq` |
-| **WO-025** | MQ-05–09, 30, 57 | Testnet ops hardening + **7-day clean soak** for `H_pq` + `H_r` | 1D · Verify | `marscoin` + ops | WO-023 | `H_pq` |
-| **WO-026** | MQ-29, MQ-33 | Docs refresh + **1–2 wk independent C++/Core spot-audit** | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
-| **WO-027** | MQ-34 | Merge latest `28.x`, set `H_pq = H_r = BIP34Height`, tag `v29.0.0` | 1E · Mainnet | `marscoin` + ops | WO-025, WO-026 | **Pre-Jan 1** |
-| **WO-028** | MQ-35a | `electrum-mars`: `slhdsa-c` C wheel + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `electrum-mars` | WO-008 | Sunset clock |
-| **WO-029** | MQ-35b | `MarsWallet`: `slhdsa-c` native/WASM + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `MarsWallet` | WO-008, WO-002 | Sunset clock |
-| **WO-030** | — | Recruit 2nd steady Litecoin merged-mining pool (no fork) | 2 · Ecosystem | ops | — | Ongoing |
-| **WO-031** | MQ-35c | Explorer `mars1z` decoding, ElectrumX `0x32` fix, pool/exchange guide | 2 · Ecosystem | `marscoin-electrumx`, explorer | WO-008 | Post-`H_pq` |
-| **WO-032** | MQ-41/42 | Transport threat model & Marscoin web/API TLS P-256 remediation | 2 · Ecosystem | `marscoin` + ops | — | **Before Mar 15, 2027** |
-| **WO-033** | MQ-20 | ABWL end-to-end capacity >4 MB & ordered `ConnectBlock` state | 3 · Hard Fork | `marscoin` | WO-024 | `H_hf` |
-| **WO-034** | D-16 | Implement reusable `P2WPQMS` (`k`-of-`n` SLH-DSA witness v3) | 3 · Hard Fork | `marscoin` | WO-008, WO-018 | `H_hf` |
-| **WO-035** | D-16 | Implement ZIP-207 **10% coinbase treasury** w/ 12th-halving sunset | 3 · Hard Fork | `marscoin` | WO-034 | `H_hf` |
-| **WO-036** | MQ-43 | Implement **Two-Lane 75/25 Scrypt/RandomX PoW** + clamped geom-mean | 3 · Hard Fork | `marscoin` | WO-001 | `H_hf` |
-| **WO-037** | MQ-30/43 | **Marsqnet v3** launch, staged attack suite & **30-day soak** | 3 · Hard Fork | `marscoin` + ops | WO-033, WO-035, WO-036 | `H_hf` |
-| **WO-038** | MQ-33/34 | **Full external audit**, pool/exchange sign-off & `H_hf` activation | 3 · Hard Fork | `marscoin` + ops | WO-037 | **Q1 2027** |
-| **WO-039** | MQ-39a | Author tiered sunset & recycling spec (`9mo`/`24mo`→`12mo`→`6yr`) | 4 · Sunset | `marscoin` | WO-005, WO-012, WO-035 | Pre-sunset |
-| **WO-040** | MQ-39b | Implement tiered freeze, reclaim reuse, recycling + live dashboard | 4 · Sunset | `marscoin`, explorer | WO-027, WO-028, WO-029, WO-038, WO-039 | Post-wallets |
-| **WO-041** | MQ-58 | Guardians for civic identity moves (`GD_` / `GX_`, 30-sol delay) | 5 · Republic | `martianrepublic`, `MarsWallet` | Next `28.x` release | Post-`28.x` |
-| **WO-042** | MQ-42b | PQ civic identity & voting sigs (`"martian-republic-civic-v1"`) | 5 · Republic | `martianrepublic`, `MarsWallet` | WO-029, WO-041 | Post-PQ |
-| **WO-043** | MQ-40 | Research: smaller few-time hash-based sig sets ("SPHINCS-") | 5 · Research | `marscoin` | WO-008 | Advisory |
-| **WO-044** | MQ-37b | Research: off-chain hash-based STARK seed-knowledge proof | 5 · Research | `marscoin` | WO-012 | Advisory |
-| **WO-045** | — | Optional non-consensus `-civicindex=1` + `getcivicrecords` RPC | 6 · v30 Mars | `marscoin` | WO-027 | Post-`H_pq` |
-| **WO-046** | — | Hash-based STARK anonymous secret-ballot voting (replaces CoinShuffle) | 6 · v30 Mars | `martianrepublic`, `MarsWallet` | WO-042 | `v30.0` |
-| **WO-047** | — | `P2WPQSH` / `OP_CHECKPQSIG` (witness v4 — keeps IPAS HTLCs post-sunset) | 6 · v30 Mars | `marscoin` | WO-034 | Before Phase 4 |
-| **WO-048** | — | `OP_CHECKTEMPLATEVERIFY` (BIP-119) hash-only covenants & clawback vaults | 6 · v30 Mars | `marscoin` | WO-047 | `v30.0` |
-| **WO-049** | — | Enable BIP-157/158 filters, refreshed `AssumeUTXO` & IBD witness pruning | 6 · v30 Mars | `marscoin`, The Seed | WO-027 | `v30.0` |
+| WO | Status | Legacy ID | Title | Phase | Target Repo | Depends On | Release Gate |
+| --- | :---: | --- | --- | --- | --- | --- | --- |
+| **WO-001** | ✅ | — | Merge `origin/28.x` + `feature/quantum-upgrade` + docs onto `release/v29.0` | 0 · Immediate | `marscoin` | — | Pre-Jan 1 |
+| **WO-002** | ⬜ | MQ-50a | Fix address reuse in `MarsWallet` (`getChangeAddressAsync`) | 0 · Immediate | `MarsWallet` | — | Immediate |
+| **WO-003** | ⬜ | MQ-50b | Decouple savings/change off Martian Republic civic address | 0 · Immediate | `martianrepublic`, `MarsWallet` | — | Immediate |
+| **WO-004** | ⬜ | MQ-50c | Eliminate fixed donation addresses & Electrum imported defaults | 0 · Immediate | `electrum-mars`, website | — | Immediate |
+| **WO-005** | ⬜ | MQ-50d | Re-run mainnet exposure census & top-holder outreach | 0 · Immediate | `marscoin` | — | Immediate |
+| **WO-006** | ⬜ | MQ-44 | Update explorer Marsqnet copy, live SLH-DSA tx link & v1 note | 0 · Immediate | explorer, website | — | Immediate |
+| **WO-007** | ✅ | MQ-32 | Publish locked `v29.0` unbundled roadmap & crypto policy | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
+| **WO-008** | ✅ | MQ-14 | Table-driven `ParamSetInfo` (`0x01`), untagged hash & P2SH-v2 | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
+| **WO-009** | ✅ | — | Clean up `SCRIPT_VERIFY_WITNESS_V2` policy flags & comments | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
+| **WO-010** | ✅ | MQ-53 | Mainnet BIP30/34 scan (`3,602,190` blks) & re-enablement at `H_pq` | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
+| **WO-011** | 🟡 | MQ-52 | `std::fabs` merged; multi-arch DGW v2 header replay pending | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
+| **WO-012** | ✅ | MQ-36/38 | Finalize & merge PR #70 (`doc/quantum-emergency-rescue-v1.md`) | 1B · Rescue | `marscoin` | WO-001 | `H_r` |
+| **WO-013** | ✅ | MQ-36 | Implement Rescue commitment index (`H_r`, `E=63,000`) + undo | 1B · Rescue | `marscoin` | WO-012 | `H_r` |
+| **WO-014** | ✅ | MQ-36/37/38 | Implement Rescue reveals (`0x01/02/03`) & break-glass (`H_bg=0`) | 1B · Rescue | `marscoin` | WO-013 | `H_r` |
+| **WO-015** | ✅ | MQ-38 | Rescue wallet RPCs, runbook, stateless aggregator & staging dry run | 1B · Rescue | `marscoin` | WO-014 | `H_r` |
+| **WO-016** | ✅ | MQ-24a | Force P2WPQH change whenever any spent input is PQ | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
+| **WO-017** | 🟡 | MQ-24b | `getquantummigrationstatus` + `migratetopq` RPCs done; Qt dialog pending | 1C · Wallet | `marscoin` | WO-016 | `H_pq` |
+| **WO-018** | ✅ | MQ-11/24 | Add `MARSPQ` PSBT signing (single-sig + 3-of-5 `P2WPQMS` ready) | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
+| **WO-019** | ✅ | MQ-23 | Descriptor-only new PQ keys, RAM cache, keypool cap & benchmark | 1C · Wallet | `marscoin` | WO-008 | `H_pq` |
+| **WO-020** | ✅ | MQ-25 | Script/unit tests, RandomX fault-injection test & ASan/UBSan fuzzers | 1D · Verify | `marscoin` | WO-008, WO-009, WO-014 | `H_pq` |
+| **WO-021** | 🟡 | MQ-26 | All dedicated PQ/Rescue tests + 11 inherited tests green; 4 Bitcoin fixtures left | 1D · Verify | `marscoin` | WO-015, WO-017, WO-018 | `H_pq` |
+| **WO-022** | ✅ | MQ-49 | Valid Marscoin Scrypt Signet genesis (`0x1f0fffff`) + Scrypt `grind` | 1D · Verify | `marscoin` | WO-001 | `H_pq` |
+| **WO-023** | 🟡 | MQ-27 | CI gates & `check-slhdsa-vendor.sh` added; remote GitHub Actions run pending | 1D · Verify | `marscoin` | WO-020, WO-021, WO-022 | `H_pq` |
+| **WO-024** | ⬜ | MQ-28 | Full-block 4M PQ stress test & IBD benchmarks (sets ABWL cap) | 1D · Verify | `marscoin` | WO-023 | `H_pq` |
+| **WO-025** | ⬜ | MQ-05–09, 30, 57 | Testnet ops hardening + **7-day clean soak** for `H_pq` + `H_r` | 1D · Verify | `marscoin` + ops | WO-023 | `H_pq` |
+| **WO-026** | ⬜ | MQ-29, MQ-33 | Docs refresh + **1–2 wk independent C++/Core spot-audit** | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
+| **WO-027** | ⬜ | MQ-34 | Merge latest `28.x`, set `H_pq = H_r = BIP34Height`, tag `v29.0.0` | 1E · Mainnet | `marscoin` + ops | WO-025, WO-026 | **Pre-Jan 1** |
+| **WO-028** | ⬜ | MQ-35a | `electrum-mars`: `slhdsa-c` C wheel + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `electrum-mars` | WO-008 | Sunset clock |
+| **WO-029** | ⬜ | MQ-35b | `MarsWallet`: `slhdsa-c` native/WASM + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `MarsWallet` | WO-008, WO-002 | Sunset clock |
+| **WO-030** | ⬜ | — | Recruit 2nd steady Litecoin merged-mining pool (no fork) | 2 · Ecosystem | ops | — | Ongoing |
+| **WO-031** | ⬜ | MQ-35c | Explorer `mars1z` decoding, ElectrumX `0x32` fix, pool/exchange guide | 2 · Ecosystem | `marscoin-electrumx`, explorer | WO-008 | Post-`H_pq` |
+| **WO-032** | ⬜ | MQ-41/42 | Transport threat model & Marscoin web/API TLS P-256 remediation | 2 · Ecosystem | `marscoin` + ops | — | **Before Mar 15, 2027** |
+| **WO-033** | ⬜ | MQ-20 | ABWL end-to-end capacity >4 MB & ordered `ConnectBlock` state | 3 · Hard Fork | `marscoin` | WO-024 | `H_hf` |
+| **WO-034** | ⬜ | D-16 | Implement reusable `P2WPQMS` (`k`-of-`n` SLH-DSA witness v3) | 3 · Hard Fork | `marscoin` | WO-008, WO-018 | `H_hf` |
+| **WO-035** | ⬜ | D-16 | Implement ZIP-207 **10% coinbase treasury** w/ 12th-halving sunset | 3 · Hard Fork | `marscoin` | WO-034 | `H_hf` |
+| **WO-036** | ⬜ | MQ-43 | Implement **Two-Lane 75/25 Scrypt/RandomX PoW** + clamped geom-mean | 3 · Hard Fork | `marscoin` | WO-001 | `H_hf` |
+| **WO-037** | ⬜ | MQ-30/43 | **Marsqnet v3** launch, staged attack suite & **30-day soak** | 3 · Hard Fork | `marscoin` + ops | WO-033, WO-035, WO-036 | `H_hf` |
+| **WO-038** | ⬜ | MQ-33/34 | **Full external audit**, pool/exchange sign-off & `H_hf` activation | 3 · Hard Fork | `marscoin` + ops | WO-037 | **Q1 2027** |
+| **WO-039** | ⬜ | MQ-39a | Author tiered sunset & recycling spec (`9mo`/`24mo`→`12mo`→`6yr`) | 4 · Sunset | `marscoin` | WO-005, WO-012, WO-035 | Pre-sunset |
+| **WO-040** | ⬜ | MQ-39b | Implement tiered freeze, reclaim reuse, recycling + live dashboard | 4 · Sunset | `marscoin`, explorer | WO-027, WO-028, WO-029, WO-038, WO-039 | Post-wallets |
+| **WO-041** | ⬜ | MQ-58 | Guardians for civic identity moves (`GD_` / `GX_`, 30-sol delay) | 5 · Republic | `martianrepublic`, `MarsWallet` | Next `28.x` release | Post-`28.x` |
+| **WO-042** | ⬜ | MQ-42b | PQ civic identity & voting sigs (`"martian-republic-civic-v1"`) | 5 · Republic | `martianrepublic`, `MarsWallet` | WO-029, WO-041 | Post-PQ |
+| **WO-043** | ⬜ | MQ-40 | Research: smaller few-time hash-based sig sets ("SPHINCS-") | 5 · Research | `marscoin` | WO-008 | Advisory |
+| **WO-044** | ⬜ | MQ-37b | Research: off-chain hash-based STARK seed-knowledge proof | 5 · Research | `marscoin` | WO-012 | Advisory |
+| **WO-045** | ⬜ | — | Optional non-consensus `-civicindex=1` + `getcivicrecords` RPC | 6 · v30 Mars | `marscoin` | WO-027 | Post-`H_pq` |
+| **WO-046** | ⬜ | — | Hash-based STARK anonymous secret-ballot voting (replaces CoinShuffle) | 6 · v30 Mars | `martianrepublic`, `MarsWallet` | WO-042 | `v30.0` |
+| **WO-047** | ⬜ | — | `P2WPQSH` / `OP_CHECKPQSIG` (witness v4 — keeps IPAS HTLCs post-sunset) | 6 · v30 Mars | `marscoin` | WO-034 | Before Phase 4 |
+| **WO-048** | ⬜ | — | `OP_CHECKTEMPLATEVERIFY` (BIP-119) hash-only covenants & clawback vaults | 6 · v30 Mars | `marscoin` | WO-047 | `v30.0` |
+| **WO-049** | ⬜ | — | Enable BIP-157/158 filters, refreshed `AssumeUTXO` & IBD witness pruning | 6 · v30 Mars | `marscoin`, The Seed | WO-027 | `v30.0` |
+
+*Legend: `✅` verified complete · `🟡` implemented/partially verified (minor follow-up noted) · `⬜` queued. Last updated: 2026-12-06.*
 
 ---
 
