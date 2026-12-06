@@ -386,7 +386,8 @@ class PSBTTest(BitcoinTestFramework):
             assert_equal(0, self.nodes[1].walletcreatefundedpsbt(inputs, outputs, 0, {param: zero_value, "add_inputs": True})["fee"])
 
         self.log.info("Test invalid fee rate settings")
-        for param, value in {("fee_rate", 100000), ("feeRate", 1)}:
+        # Marscoin DEFAULT_TRANSACTION_MAXFEE is 1.0 MARS (10x Bitcoin's 0.1 BTC).
+        for param, value in {("fee_rate", 1000000), ("feeRate", 10)}:
             assert_raises_rpc_error(-4, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
                 self.nodes[1].walletcreatefundedpsbt, inputs, outputs, 0, {param: value, "add_inputs": True})
             assert_raises_rpc_error(-3, "Amount out of range",

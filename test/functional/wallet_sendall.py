@@ -277,12 +277,13 @@ class SendallTest(BitcoinTestFramework):
         self.log.info("Test sendall fails if the transaction fee exceeds the maxtxfee")
         self.add_utxos([21])
 
+        # Marscoin DEFAULT_TRANSACTION_MAXFEE is 1.0 MARS (10x Bitcoin's 0.1 BTC).
         assert_raises_rpc_error(
                 -4,
                 "Fee exceeds maximum configured by user",
                 self.wallet.sendall,
                 recipients=[self.remainder_target],
-                fee_rate=100000)
+                fee_rate=1000000)
 
     @cleanup
     def sendall_fails_on_low_fee(self):
