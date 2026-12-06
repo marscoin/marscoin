@@ -164,12 +164,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential python3
 
+      - name: Verify SLH-DSA vendored source manifest
+        run: |
+          ./contrib/devtools/check-slhdsa-vendor.sh
+
       - name: Run SLH-DSA KAT against the vendored implementation
         run: |
           ./contrib/devtools/slh-dsa-kat.sh
 
   linux-pq-boost-tests:
-    name: Linux PQ Boost Unit Tests
+    name: Linux PQ Unit & Functional Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
@@ -198,13 +202,76 @@ jobs:
       - name: Configure
         run: |
           ./autogen.sh
-          ./configure --without-gui --disable-bench
+          ./configure --without-gui --without-bdb --with-sqlite=yes --enable-tests --disable-bench --enable-randomx-vendor
 
       - name: Build
         run: |
-          make -j"$(nproc)"
+          make -C src -j"$(nproc)" marscoind marscoin-cli marscoin-tx marscoin-util test/test_marscoin
 
-      - name: Run PQ tests
+      - name: Run PQ, Rescue, Validation & PoW unit suites
         run: |
           ./src/test/test_marscoin --run_test='crypto_tests/pq_*'
-          ./src/test/test_marscoin --run_test=script_tests/p2wpqh_spend_verifies
+          ./src/test/test_marscoin --run_test=script_tests,pq_sighash_tests,pq_rescue_tests,pq_hd_tests,pq_descriptor_tests,validation_tests,pow_tests,walletload_tests,transaction_tests
+
+      - name: Run v29.0 functional test gate
+        run: |
+          python3 test/functional/test_runner.py -j"$(nproc)" \
+            feature_pq_consensus.py \
+            feature_pq_rescue.py \
+            feature_pq_migration.py \
+            wallet_pq_psbt.py \
+            wallet_pq_hd.py \
+            wallet_pq_safety.py \
+            feature_signet.py \
+            tool_signet_miner.py \
+            mempool_datacarrier.py \
+            feature_rbf.py \
+            feature_versionbits_warning.py \
+            feature_notifications.py \
+            rpc_validateaddress.py \
+            rpc_blockchain.py \
+            rpc_psbt.py \
+            wallet_create_tx.py \
+            wallet_send.py \
+            wallet_sendall.py \
+            wallet_fundrawtransaction.py \
+            wallet_importdescriptors.py
+
+  linux-pq-fuzz-smoke:
+    name: Linux PQ & Rescue ASan/UBSan Fuzz Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            llvm \
+            automake \
+            libtool \
+            autotools-dev \
+            pkg-config \
+            python3 \
+            libevent-dev \
+            libboost-dev \
+            libsqlite3-dev \
+            libssl-dev
+
+      - name: Configure with libFuzzer + ASan + UBSan
+        run: |
+          ./autogen.sh
+          ./configure CC=clang CXX=clang++ --without-gui --without-bdb --disable-bench --enable-fuzz --with-sanitizers=fuzzer,address,undefined
+
+      - name: Build fuzz binary
+        run: |
+          make -C src -j"$(nproc)" test/fuzz/fuzz
+
+      - name: Run pq_witness and pq_rescue libFuzzer smoke (120s each)
+        run: |
+          FUZZ=pq_witness ./src/test/fuzz/fuzz -max_total_time=120
+          FUZZ=pq_rescue ./src/test/fuzz/fuzz -max_total_time=120
