@@ -143,6 +143,10 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
             abwl_states.emplace(key.second, abwl_state);
             abwl_cursor->Next();
         }
+        if (!abwl_cursor->StatusOk()) {
+            LogError("%s: LevelDB iterator error while reading ABWL state\n", __func__);
+            return false;
+        }
     }
 
     std::unique_ptr<CDBIterator> pcursor(NewIterator());
@@ -184,6 +188,10 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
         } else {
             break;
         }
+    }
+    if (!pcursor->StatusOk()) {
+        LogError("%s: LevelDB iterator error while reading block index\n", __func__);
+        return false;
     }
 
     return true;

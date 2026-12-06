@@ -143,6 +143,9 @@ public:
 
     bool Valid() const;
 
+    //! Returns false if LevelDB recorded an I/O or checksum-corruption error during iteration.
+    bool StatusOk() const;
+
     void SeekToFirst();
 
     template<typename K> void Seek(const K& key) {
