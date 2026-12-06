@@ -1491,6 +1491,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
         rv.pushKV("height", gate_height);
         softforks.pushKV(name, std::move(rv));
     };
+    push_height_gate("pqwitness", cp.nPQWitnessActivationHeight);
     push_height_gate("rescue", cp.nRescueHeight);
     push_height_gate("breakglass", cp.nBreakGlassHeight);
     return softforks;
