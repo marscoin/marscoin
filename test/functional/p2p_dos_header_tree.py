@@ -42,18 +42,18 @@ class RejectLowDifficultyHeadersTest(BitcoinTestFramework):
         bad_pow.rehash()
 
         peer1 = self.nodes[1].add_p2p_connection(P2PInterface())
-        with self.nodes[1].assert_debug_log(["high-hash"]):
+        with self.nodes[1].assert_debug_log(["header with invalid proof of work"]):
             peer1.send_message(msg_headers([bad_pow]))
             peer1.wait_for_disconnect()
         assert_equal(len(self.nodes[1].getchaintips()), 1)
         assert_equal(self.nodes[1].getblockchaininfo()["headers"], 0)
 
-        self.log.info("Verify header claiming difficulty below powLimit (bad-diffbits / high-hash) is rejected")
+        self.log.info("Verify header claiming difficulty below powLimit (bad-diffbits / invalid PoW) is rejected")
         low_diff = create_block(int(gen_hash, 16), create_coinbase(1), gen_hdr["time"] + 150, version=1)
         low_diff.nBits = 0x207fffff  # regtest target — invalid on testnet3 (powLimit 0x1e0ffff0)
         low_diff.solve()
         peer0 = self.nodes[0].add_p2p_connection(P2PInterface())
-        with self.nodes[0].assert_debug_log(["high-hash"]):
+        with self.nodes[0].assert_debug_log(["header with invalid proof of work"]):
             peer0.send_message(msg_headers([CBlockHeader(low_diff)]))
             peer0.wait_for_disconnect()
         assert_equal(len(self.nodes[0].getchaintips()), 1)
