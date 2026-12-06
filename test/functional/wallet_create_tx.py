@@ -56,10 +56,11 @@ class CreateTxWalletTest(BitcoinTestFramework):
         outputs = {self.nodes[0].getnewaddress(address_type='bech32'): 0.000025 for _ in range(400)}
         raw_tx = self.nodes[0].createrawtransaction(inputs=[], outputs=outputs)
 
-        # Marscoin DEFAULT_TRANSACTION_MAXFEE is 1.0 MARS (10x Bitcoin's 0.1 BTC).
-        for fee_setting in ['-minrelaytxfee=0.1', '-mintxfee=0.1', '-paytxfee=0.1']:
+        # Pin -maxtxfee=0.1 (Marscoin's default is 1.0 MARS) so 0.01/kvB exceeds maxtxfee
+        # without tripping the high -minrelaytxfee stderr warning.
+        for fee_setting in ['-minrelaytxfee=0.01', '-mintxfee=0.01', '-paytxfee=0.01']:
             self.log.info('Check maxtxfee in combination with {}'.format(fee_setting))
-            self.restart_node(0, extra_args=[fee_setting])
+            self.restart_node(0, extra_args=[fee_setting, '-maxtxfee=0.1'])
             assert_raises_rpc_error(
                 -6,
                 "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
