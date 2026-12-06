@@ -2332,8 +2332,11 @@ bool DescriptorScriptPubKeyMan::TopUpWithDB(WalletBatch& batch, unsigned int siz
         target_size = size;
     } else {
         target_size = m_keypool_size;
-        if (IsPQ()) target_size = std::min<unsigned int>(target_size, DEFAULT_PQ_KEYPOOL_SIZE);
     }
+    // SLH-DSA key generation is much heavier than secp256k1; cap automatic and
+    // bulk keypoolrefill(N) expansion for wpq() descriptors (explicit range
+    // imports via importdescriptors still honor m_wallet_descriptor.range_end).
+    if (IsPQ()) target_size = std::min<unsigned int>(target_size, DEFAULT_PQ_KEYPOOL_SIZE);
 
     // Calculate the new range_end
     int32_t new_range_end = std::max(m_wallet_descriptor.next_index + (int32_t)target_size, m_wallet_descriptor.range_end);
