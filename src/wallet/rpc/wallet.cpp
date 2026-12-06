@@ -414,7 +414,7 @@ static RPCHelpMan getnewpqaddress()
             CHECK_NONFATAL(pq_dest);
             uint256 program;
             std::copy(pq_dest->begin(), pq_dest->end(), program.begin());
-            uint8_t param_set_id;
+            uint8_t param_set_id{0};
             std::vector<unsigned char> pubkey, privkey;
             const auto provider{pwallet->GetSolvingProvider(GetScriptForDestination(*op_dest))};
             CHECK_NONFATAL(provider && provider->GetPQKey(program, param_set_id, pubkey, privkey));

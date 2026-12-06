@@ -297,16 +297,19 @@ class AssumeutxoTest(BitcoinTestFramework):
         # Load snapshot
         snapshot_node.loadtxoutset(snapshot['path'])
 
-        # Connect nodes and verify the ibd_node can sync-up the headers-chain from the snapshot_node
-        self.connect_nodes(ibd_node.index, snapshot_node.index)
+        # Connect nodes. Unlike upstream Bitcoin, AuxPoW block headers are read from disk
+        # (net_processing.cpp: ProcessMessage getheaders), so an AssumeUTXO node without
+        # historical blocks on disk intentionally ignores getheaders for unstored heights
+        # until background sync populates disk blocks. Verify it ignores the request safely
+        # and ibd_node keeps zero inflight block requests.
         snapshot_block_hash = snapshot['base_hash']
-        self.wait_until(lambda: next(filter(lambda x: x['hash'] == snapshot_block_hash, ibd_node.getchaintips()), default_value)['status'] == "headers-only")
+        with snapshot_node.assert_debug_log(["ProcessMessage: ignoring getheaders request that we do not have on disk yet"]):
+            self.connect_nodes(ibd_node.index, snapshot_node.index)
+            self.wait_until(lambda: len(ibd_node.getpeerinfo()) == 1)
+            time.sleep(1)
 
-        # Once the headers-chain is synced, the ibd_node must avoid requesting historical blocks from the snapshot_node.
-        # If it does request such blocks, the snapshot_node will ignore requests it cannot fulfill, causing the ibd_node
-        # to stall. This stall could last for up to 10 min, ultimately resulting in an abrupt disconnection due to the
-        # ibd_node's perceived unresponsiveness.
-        time.sleep(3)  # Sleep here because we can't detect when a node avoids requesting blocks from other peer.
+        # Ensure ibd_node does not stall with inflight historical block requests.
+        time.sleep(2)
         assert_equal(len(ibd_node.getpeerinfo()[0]['inflight']), 0)
 
         # Now disconnect nodes and finish background chain sync

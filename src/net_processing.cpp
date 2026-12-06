@@ -4549,7 +4549,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                explicitly ignore the request.  */
             if (header.IsNull ())
               {
-                  LogDebug(BCLog::NET, "%s: ignoring getheaders request that we do not have on disk yet", __func__);
+                  LogDebug(BCLog::NET, "%s: ignoring getheaders request that we do not have on disk yet\n", __func__);
                   return;
               }
 
