@@ -384,7 +384,7 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
         prev_tip = n1.getblockheader(big_block.hash)["previousblockhash"]
         n1.invalidateblock(big_block.hash)
         assert_equal(n1.getbestblockhash(), prev_tip)
-        self.generatetoaddress(n1, 2, legacy_miner)
+        self.generatetoaddress(n1, 2, legacy_miner, sync_fun=self.no_op)
         self.connect_nodes(0, 1)
         self.sync_blocks(timeout=120)
         assert_equal(n0.getbestblockhash(), n1.getbestblockhash())
