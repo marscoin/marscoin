@@ -76,7 +76,7 @@ INVALID_DATA = [
     ),
     ("mars1jn4dfm", "Empty Bech32 data section", []),
     (
-        "mars1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq650h3q",
+        "mars1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqajlvs4",
         "Invalid padding in Bech32 data section",
         [],
     ),

@@ -73,7 +73,7 @@ class CreateTxWalletTest(BitcoinTestFramework):
             )
 
         self.log.info('Check maxtxfee in combination with settxfee')
-        self.restart_node(0)
+        self.restart_node(0, extra_args=['-maxtxfee=0.1'])
         self.nodes[0].settxfee(0.01)
         assert_raises_rpc_error(
             -6,
