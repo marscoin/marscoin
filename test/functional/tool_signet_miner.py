@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from test_framework.descriptors import descsum_create
 from test_framework.key import ECKey
 from test_framework.script_util import key_to_p2wpkh_script
 from test_framework.test_framework import BitcoinTestFramework
@@ -43,7 +44,12 @@ class SignetMinerTest(BitcoinTestFramework):
     def run_test(self):
         node = self.nodes[0]
         # import private key needed for signing block
-        node.importprivkey(bytes_to_wif(CHALLENGE_PRIVATE_KEY))
+        wif = bytes_to_wif(CHALLENGE_PRIVATE_KEY)
+        if self.options.descriptors:
+            res = node.importdescriptors([{"desc": descsum_create(f"wpkh({wif})"), "timestamp": "now"}])
+            assert_equal(res[0]["success"], True)
+        else:
+            node.importprivkey(wif)
 
         # generate block with signet miner tool
         base_dir = self.config["environment"]["SRCDIR"]
@@ -55,7 +61,7 @@ class SignetMinerTest(BitcoinTestFramework):
                 'generate',
                 f'--address={node.getnewaddress()}',
                 f'--grind-cmd={self.options.bitcoinutil} grind',
-                '--nbits=1d00ffff',
+                '--nbits=1f0fffff',
                 f'--set-block-time={int(time.time())}',
             ], check=True, stderr=subprocess.STDOUT)
         assert_equal(node.getblockcount(), 1)

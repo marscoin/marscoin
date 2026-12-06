@@ -281,7 +281,7 @@ def do_generate(args):
         if args.nbits is not None:
             logging.error("Cannot specify --nbits and --min-nbits")
             return 1
-        args.nbits = "1e0377ae"
+        args.nbits = "1f0fffff"
         logging.info("Using nbits=%s" % (args.nbits))
 
     if args.set_block_time is None:
