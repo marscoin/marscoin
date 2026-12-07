@@ -98,9 +98,9 @@ flowchart TD
 | WO | Status | Legacy ID | Title | Phase | Target Repo | Depends On | Release Gate |
 | --- | :---: | --- | --- | --- | --- | --- | --- |
 | **WO-001** | ✅ | — | Merge `origin/28.x` + `feature/quantum-upgrade` + docs onto `release/v29.0` | 0 · Immediate | `marscoin` | — | Pre-Jan 1 |
-| **WO-002** | ⬜ | MQ-50a | Fix address reuse in `MarsWallet` (`getChangeAddressAsync`) | 0 · Immediate | `MarsWallet` | — | Immediate |
-| **WO-003** | ⬜ | MQ-50b | Decouple savings/change off Martian Republic civic address | 0 · Immediate | `martianrepublic`, `MarsWallet` | — | Immediate |
-| **WO-004** | ⬜ | MQ-50c | Eliminate fixed donation addresses & Electrum imported defaults | 0 · Immediate | `electrum-mars`, website | — | Immediate |
+| **WO-002** | 🟡 | MQ-50a | **Draft PR open** (`MartianRepublicMobile#12` / `fix/wo-002-address-reuse` `650432c6`, `211/211` Jest tests); pending merge & release | 0 · Immediate | `MarsWallet` | — | Immediate |
+| **WO-003** | 🟡 | MQ-50b | **Draft PRs open w/ 1-click sweep UI** (`martianrepublic#28` `e7bd4a8` `215/215` tests; `MartianRepublicMobile#12` `bfda79aa` `47/47` tests); pending merge | 0 · Immediate | `martianrepublic`, `MarsWallet` | — | Immediate |
+| **WO-004** | 🟡 | MQ-50c | **Draft PRs open** (`electrum-mars#20` `a43358ce9` `113/113` tests; `marscoin-front#27` `c69dc25`); live donation rotation pending | 0 · Immediate | `electrum-mars`, website | — | Immediate |
 | **WO-005** | ⬜ | MQ-50d | Re-run mainnet exposure census & top-holder outreach | 0 · Immediate | `marscoin` | — | Immediate |
 | **WO-006** | ⬜ | MQ-44 | Update explorer Marsqnet copy, live SLH-DSA tx link & v1 note | 0 · Immediate | explorer, website | — | Immediate |
 | **WO-007** | ✅ | MQ-32 | Publish locked `v29.0` unbundled roadmap & crypto policy | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
@@ -147,7 +147,7 @@ flowchart TD
 | **WO-048** | ⬜ | — | `OP_CHECKTEMPLATEVERIFY` (BIP-119) hash-only covenants & clawback vaults | 6 · v30 Mars | `marscoin` | WO-047 | `v30.0` |
 | **WO-049** | ⬜ | — | Enable BIP-157/158 filters, refreshed `AssumeUTXO` & IBD witness pruning | 6 · v30 Mars | `marscoin`, The Seed | WO-027 | `v30.0` |
 
-*Legend: `✅` verified complete · `🟡` implemented/partially verified (minor follow-up noted) · `⬜` queued. Last updated: 2026-12-06.*
+*Legend: `✅` verified complete · `🟡` implemented/partially verified (minor follow-up noted) · `⬜` queued. Last updated: 2026-12-07.*
 
 ---
 
