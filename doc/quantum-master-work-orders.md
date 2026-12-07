@@ -122,7 +122,7 @@ flowchart TD
 | **WO-023** | ✅ | MQ-27 | 8/8 CI jobs + Secret Scan green (`47694776866`: Linux/macOS Qt5, fuzz, KAT, 26 functional tests) | 1D · Verify | `marscoin` | WO-020, WO-021, WO-022 | `H_pq` |
 | **WO-024** | ✅ | MQ-28 | Full-block 4M PQ (`2,940` sigs) & `100k` `RescueDB` benchmark; `32M WU` ABWL rec. | 1D · Verify | `marscoin` | WO-023 | `H_pq` |
 | **WO-025** | 🟡 | MQ-05–09, 30, 57 | **7-day soak LIVE** (`2026-12-06→13`, `e9d399553f`); 3 nodes + `MQ-08` + live PQ/`MRC` @ `40,902` | 1D · Verify | `marscoin` + ops | WO-023 | `H_pq` |
-| **WO-026** | ⬜ | MQ-29, MQ-33 | Docs refresh + **1–2 wk independent C++/Core spot-audit** | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
+| **WO-026** | 🟡 | MQ-29, MQ-33 | **Docs refreshed + audit brief added** (`doc/quantum-v29-audit-brief.md`); multi-AI & **1–2 wk spot-audit** queued | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
 | **WO-027** | ⬜ | MQ-34 | Merge latest `28.x`, set `H_pq = H_r = BIP34Height`, tag `v29.0.0` | 1E · Mainnet | `marscoin` + ops | WO-025, WO-026 | **Pre-Jan 1** |
 | **WO-028** | ⬜ | MQ-35a | `electrum-mars`: `slhdsa-c` C wheel + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `electrum-mars` | WO-008 | Sunset clock |
 | **WO-029** | ⬜ | MQ-35b | `MarsWallet`: `slhdsa-c` native/WASM + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `MarsWallet` | WO-008, WO-002 | Sunset clock |
@@ -463,7 +463,7 @@ flowchart TD
 - **Repo:** `marscoin`
 - **Depends on:** `WO-023`, `WO-024`
 - **Steps:**
-  1. Refresh stale docs: `doc/quantum-signatures-sphincs-v1.md`, `doc/quantum-address-format-v1.md` (retire `1pq`, specify `mars1z`), `doc/randomx-consensus-profile-v1.md`, `doc/marsqnet-onboarding.md`, `doc/wiki-marsqnet-quickstart.md`.
+  1. ✅ *(2026-12-06)* Refresh stale docs (`doc/quantum-signatures-sphincs-v1.md`, `doc/quantum-address-format-v1.md` retiring `1pq` for `mars1z`, `doc/randomx-consensus-profile-v1.md`, `doc/marsqnet-onboarding.md`, `doc/wiki-marsqnet-quickstart.md`) and publish Stage 1 review package (`doc/quantum-v29-audit-brief.md`).
   2. Freeze audit RC tag and run **both**: (a) multi-model AI adversarial consensus audit, and (b) **time-boxed 1–2 week independent C++/Bitcoin Core security reviewer spot-audit** focused on `slhdsa-c`, `pq_sphincs*`, `pq_hd*`, `interpreter.cpp` (sighash + v2), `validation.cpp` (activation gating, BIP30/34), `policy.*`, `rescue.*` (`AID`/`SDP`/undo), and `cpqkey`/`wpq()`.
   3. Fix every Critical/High/Medium finding with regression tests; document any explicitly accepted Low/Info findings.
 - **Acceptance:** Written spot-audit report archived; all Critical/High issues closed.
