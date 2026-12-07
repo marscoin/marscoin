@@ -27,11 +27,11 @@ RandomX is required for proof of work: a node built without
 signature checks need no option; SLH-DSA is built into every node.
 
 ```bash
-git clone --branch feature/quantum-upgrade https://github.com/marscoin/marscoin.git
+git clone --branch release/v29.0 https://github.com/marscoin/marscoin.git
 cd marscoin
 ./autogen.sh
-./configure --without-gui --disable-tests --disable-bench --enable-randomx-vendor
-make -j"$(nproc)" src/marscoind src/marscoin-cli
+./configure --without-gui --without-bdb --with-sqlite=yes --disable-tests --disable-bench --enable-randomx-vendor
+make -C src -j"$(nproc)" marscoind marscoin-cli
 ```
 
 ## 3) Minimal config
@@ -51,7 +51,6 @@ fallbackfee=0.0002
 addnode=161.35.136.251:29348
 addnode=137.184.66.189:29348
 addnode=159.203.79.101:29348
-addnode=104.236.58.205:49338
 ```
 
 ## 4) Start node
