@@ -48,6 +48,33 @@ XOR_CHUNK = 8 << 20  # multiple of the 8-byte key, so the key phase stays aligne
 MAX_REVEALS_PER_ADDRESS = 4
 OP_CHECKSIG = 0xAC
 OP_CHECKMULTISIG = 0xAE
+BALANCE_TIERS = [
+    (100_000 * census.COIN, ">=100k"),
+    (10_000 * census.COIN, "10k-100k"),
+    (1_000 * census.COIN, "1k-10k"),
+    (0, "<1k"),
+]
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def balance_tier(value_sat):
+    for threshold, label in BALANCE_TIERS:
+        if value_sat >= threshold:
+            return label
+    return "<1k"
+
+
+def b58check(version_byte, payload):
+    data = bytes([version_byte]) + payload
+    chk = hashlib.sha256(hashlib.sha256(data).digest()).digest()[:4]
+    raw = data + chk
+    n = int.from_bytes(raw, "big")
+    out = []
+    while n > 0:
+        n, rem = divmod(n, 58)
+        out.append(_B58_ALPHABET[rem])
+    pad = len(raw) - len(raw.lstrip(b"\x00"))
+    return ("1" * pad) + "".join(reversed(out))
 
 
 def hash160(data):
@@ -97,9 +124,10 @@ def script_pushes(script):
 # --- snapshot ---------------------------------------------------------------
 
 def load_snapshot(path, tip_height):
-    """Return (p2pkh, p2sh, other_stats, totals). p2pkh/p2sh map hash -> [(height, value), ...]."""
+    """Return (p2pkh, p2sh, p2pk, other_stats, totals). Maps map key -> [(height, value), ...]."""
     p2pkh = defaultdict(list)
     p2sh = defaultdict(list)
+    p2pk = defaultdict(list)
     other = defaultdict(lambda: [0, 0])
     total_coins = total_value = 0
     with open(path, "rb") as f:
@@ -123,7 +151,8 @@ def load_snapshot(path, tip_height):
                 elif size == 1:
                     p2sh[r.read(20)].append((height, value))
                 elif size in (2, 3, 4, 5):
-                    r.read(32)
+                    pk_key = bytes([size]) + r.read(32)
+                    p2pk[pk_key].append((height, value))
                     bucket = other[("p2pk", census.age_bucket(height, tip_height))]
                     bucket[0] += 1
                     bucket[1] += value
@@ -135,13 +164,15 @@ def load_snapshot(path, tip_height):
                     elif kind == "p2sh":
                         p2sh[bytes(raw[2:22])].append((height, value))
                     else:
+                        if kind == "p2pk":
+                            p2pk[bytes(raw)].append((height, value))
                         bucket = other[(kind, census.age_bucket(height, tip_height))]
                         bucket[0] += 1
                         bucket[1] += value
                 total_coins += 1
                 total_value += value
                 read += 1
-    return p2pkh, p2sh, other, (base_hash, total_coins, total_value)
+    return p2pkh, p2sh, p2pk, other, (base_hash, total_coins, total_value)
 
 
 # --- block files ------------------------------------------------------------
@@ -355,10 +386,15 @@ def main():
     parser.add_argument("--rpcport", type=int, default=8332)
     parser.add_argument("--spot-check", type=int, default=0)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--outreach-json",
+        default=None,
+        help="Optional PRIVATE off-repo path for reused addresses >=1k MARS (NEVER commit to git)",
+    )
     args = parser.parse_args()
     t0 = time.time()
 
-    p2pkh, p2sh, other, (base_hash, coins, total) = load_snapshot(args.snapshot, args.tip_height)
+    p2pkh, p2sh, p2pk, other, (base_hash, coins, total) = load_snapshot(args.snapshot, args.tip_height)
     t_snapshot = time.time() - t0
 
     scanner = Scanner(p2pkh, p2sh)
@@ -386,17 +422,94 @@ def main():
             bucket = by_age[census.age_bucket(height, args.tip_height)]
             bucket[0] += 1
             bucket[1] += value
+
+    # Aggregate balance-tier x exposure-class x age matrices (WO-005, no individual addresses).
+    tier_summary = {
+        cls: {label: [0, 0, 0] for _, label in BALANCE_TIERS}
+        for cls in ("exposed_at_rest", "exposed_by_reuse", "hashed_unrevealed")
+    }
+    tier_by_age = {
+        cls: {label: defaultdict(lambda: [0, 0]) for _, label in BALANCE_TIERS}
+        for cls in ("exposed_at_rest", "exposed_by_reuse", "hashed_unrevealed")
+    }
+    outreach_rows = []
+
+    def record_entity(cls, outputs, outreach_meta=None):
+        addr_total = sum(v for _, v in outputs)
+        tier = balance_tier(addr_total)
+        slot = tier_summary[cls][tier]
+        slot[0] += 1
+        slot[1] += len(outputs)
+        slot[2] += addr_total
+        for height, value in outputs:
+            ab = tier_by_age[cls][tier][census.age_bucket(height, args.tip_height)]
+            ab[0] += 1
+            ab[1] += value
+        if outreach_meta is not None and addr_total >= 1_000 * census.COIN:
+            kind, h = outreach_meta
+            ver = 50 if kind == "pkh" else 5
+            heights_list = [ht for ht, _ in outputs]
+            outreach_rows.append({
+                "address": b58check(ver, h),
+                "kind": "p2pkh" if kind == "pkh" else "p2sh",
+                "tier": tier,
+                "coins": len(outputs),
+                "value_sat": addr_total,
+                "value_mars": round(addr_total / census.COIN, 8),
+                "oldest_height": min(heights_list),
+                "newest_height": max(heights_list),
+            })
+
+    for outputs in p2pk.values():
+        record_entity("exposed_at_rest", outputs)
+    for kind, mapping in (("pkh", p2pkh), ("sh", p2sh)):
+        for h, outputs in mapping.items():
+            if (kind, h) in exposed:
+                record_entity("exposed_by_reuse", outputs, (kind, h) if args.outreach_json else None)
+            else:
+                record_entity("hashed_unrevealed", outputs)
+
+    if args.outreach_json:
+        outreach_rows.sort(key=lambda r: r["value_sat"], reverse=True)
+        with open(args.outreach_json, "w", encoding="utf-8") as of:
+            json.dump({
+                "warning": "PRIVATE OFF-REPO OUTREACH DATA — DO NOT COMMIT TO GIT",
+                "tip_height": args.tip_height,
+                "base_block_hash": base_hash,
+                "min_mars": 1000,
+                "count": len(outreach_rows),
+                "total_mars": round(sum(r["value_sat"] for r in outreach_rows) / census.COIN, 8),
+                "addresses": outreach_rows,
+            }, of, indent=2)
+        os.chmod(args.outreach_json, 0o600)
+
     p2pkh_value = sum(v for outs in p2pkh.values() for _, v in outs)
+    p2sh_value = sum(v for outs in p2sh.values() for _, v in outs)
     p2pk_value = sum(v for (kind, _), (_, v) in other.items() if kind == "p2pk")
     checks = spot_check(rpc, scanner, exposed, args.spot_check) if args.spot_check else None
 
     result = {
         "base_block_hash": base_hash, "coins": coins, "total_value": total,
-        "p2pkh_addresses": len(p2pkh), "p2pkh_value": p2pkh_value, "p2sh_addresses": len(p2sh),
+        "p2pkh_addresses": len(p2pkh), "p2pkh_value": p2pkh_value,
+        "p2sh_addresses": len(p2sh), "p2sh_value": p2sh_value,
+        "p2pk_keys": len(p2pk), "exposed_p2pk_value": p2pk_value,
         "exposed_reuse": {"p2pkh_addresses": sums["pkh"][0], "p2pkh_coins": sums["pkh"][1], "p2pkh_value": sums["pkh"][2],
                           "p2sh_addresses": sums["sh"][0], "p2sh_coins": sums["sh"][1], "p2sh_value": sums["sh"][2]},
         "exposed_reuse_by_age": {a: {"count": c, "value": v} for a, (c, v) in by_age.items()},
-        "exposed_p2pk_value": p2pk_value,
+        "balance_tiers": {
+            cls: {
+                label: {"addresses": a, "coins": c, "value": v}
+                for label, (a, c, v) in tiers.items()
+            }
+            for cls, tiers in tier_summary.items()
+        },
+        "balance_tiers_by_age": {
+            cls: {
+                label: {age: {"coins": c, "value": v} for age, (c, v) in ages.items()}
+                for label, ages in tiers.items()
+            }
+            for cls, tiers in tier_by_age.items()
+        },
         "scan": {"block_files": len(files), "blocks": scanner.blocks, "auxpow_blocks": scanner.auxpow_blocks,
                  "transactions": scanner.txs, "unparsed_blocks": scanner.bad_blocks,
                  "pubkeys_seen": scanner.pubkeys_seen, "reveal_blocks": len(all_blocks),
@@ -430,6 +543,12 @@ def main():
         if c:
             print(f"  {label:11s} {c:>10,} coins  {mars(v):>22}  {pct(v)}")
     exposed_total = p2pk_value + e["p2pkh_value"] + e["p2sh_value"]
+    print("\nBy balance tier (aggregate address/key totals):")
+    for cls in ("exposed_at_rest", "exposed_by_reuse", "hashed_unrevealed"):
+        print(f"  {cls}:")
+        for _, label in BALANCE_TIERS:
+            a, c, v = tier_summary[cls][label]
+            print(f"    {label:9s} {a:>8,} addrs {c:>10,} coins  {mars(v):>22}  {pct(v)}")
     print(f"\nExposed in total (P2PK at rest + revealed hashed): {mars(exposed_total)} ({pct(exposed_total)})")
     if checks:
         print(f"Spot checks against the node's decoded blocks: {checks[0]}/{checks[1]} confirmed")

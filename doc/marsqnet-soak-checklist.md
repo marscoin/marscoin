@@ -45,7 +45,7 @@ Verify faucet public status endpoint (`/api/status`) reports `ok: true` and `sta
 
 ## Mid-soak event checks
 
-- [ ] Verify `MRC v1` commitment reaches maturity (`mature: true`) at height `41,622` (~24.6 h post-Day-0).
+- [x] Verify `MRC v1` commitment reaches maturity (`mature: true`) at height `41,622` (~24.6 h post-Day-0). *(Verified `2026-12-08T17:20Z` at height `41,992`: `active.mature: true`, `consumed: false`, `expired: false`, after crossing RandomX epoch transition `41,025`.)*
 - [ ] Restart each node service once cleanly during soak and confirm: active service, wallets reloaded, `SyncRescueDB()` fast-path clean match, same best hash as peers, faucet `/api/status` `ok: true`.
 - [ ] Run a brief 2-miner failover drill (`MQ-05` / `MQ-57`): pause primary miner > 10 min, confirm backup miner advances chain without split > 15 min, then resume primary.
 - [ ] Confirm induced-stall watchdog notification (`MQ-07`) and faucet `503` pause behavior (`MQ-08`).
@@ -71,6 +71,8 @@ Verify faucet public status endpoint (`/api/status`) reports `ok: true` and `sta
 | :--- | ---: | :--- | :---: | :---: | :---: | :--- |
 | `2026-12-06 21:29` | `40,702` | `d6ec77a14d69…` | `3 / 3` | Yes (`e9d39955`) | Yes | Rolling in-place upgrade complete; zero `-reindex` |
 | `2026-12-07 03:33` | `40,902` | `f875207f0e1d…` | `3 / 3` | Yes (`e9d39955`) | Yes | Day-0 live `migratetopq`, `P2WPQH` spend, `MARSPQ` PSBT & `MRC v1` verified |
+| `2026-12-07 20:00` | `41,364` | *(observer check)* | — | — | — | Passed RandomX epoch transition `41,025` (`+662` `v29.0` blocks); `MRC v1` `258` blocks from maturity |
+| `2026-12-08 17:20` | `41,992` | *(observer check)* | — | — | — | `+1,290` `v29.0` blocks; `MRC v1` `692cbff3…` confirmed **`mature: true`** (matured at `41,622`) |
 
 ## Suggested log commands
 
