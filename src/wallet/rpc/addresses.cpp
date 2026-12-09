@@ -51,13 +51,15 @@ RPCHelpMan getnewaddress()
 
     OutputType output_type = pwallet->m_default_address_type;
     if (!request.params[1].isNull()) {
-        std::optional<OutputType> parsed = ParseOutputType(request.params[1].get_str());
+        const std::string addr_type_str = request.params[1].get_str();
+        if (addr_type_str == FormatOutputType(OutputType::BECH32_PQ)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Use getnewpqaddress for post-quantum addresses");
+        }
+        std::optional<OutputType> parsed = ParseOutputType(addr_type_str);
         if (!parsed) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[1].get_str()));
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", addr_type_str));
         } else if (parsed.value() == OutputType::BECH32M && pwallet->GetLegacyScriptPubKeyMan()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Legacy wallets cannot provide bech32m addresses");
-        } else if (parsed.value() == OutputType::BECH32_PQ) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Use getnewpqaddress for post-quantum addresses");
         }
         output_type = parsed.value();
     }
@@ -283,8 +285,8 @@ RPCHelpMan addmultisigaddress()
         std::optional<OutputType> parsed = ParseOutputType(request.params[3].get_str());
         if (!parsed) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[3].get_str()));
-        } else if (parsed.value() == OutputType::BECH32M) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m multisig addresses cannot be created with legacy wallets");
+        } else if (parsed.value() == OutputType::BECH32M || parsed.value() == OutputType::BECH32_PQ) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq multisig addresses cannot be created with legacy wallets");
         }
         output_type = parsed.value();
     }

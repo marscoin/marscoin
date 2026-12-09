@@ -32,9 +32,10 @@ std::optional<OutputType> ParseOutputType(const std::string& type)
         return OutputType::BECH32;
     } else if (type == OUTPUT_TYPE_STRING_BECH32M) {
         return OutputType::BECH32M;
-    } else if (type == OUTPUT_TYPE_STRING_BECH32_PQ) {
-        return OutputType::BECH32_PQ;
     }
+    // Note: "bech32-pq" is intentionally NOT parsed here (see outputtype.h); PQ addresses
+    // are generated exclusively via getnewpqaddress / post-activation change routing so
+    // multisig/legacy/pre-activation callers cannot crash or bypass IsPQActive() (P2-3 / P3-H2).
     return std::nullopt;
 }
 

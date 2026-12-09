@@ -12,6 +12,7 @@
 #include <script/script.h>
 #include <script/solver.h>
 #include <tinyformat.h>
+#include <util/moneystr.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/fees.h>
@@ -205,6 +206,15 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
     CCoinControl base_cc;
     CFeeRate fee_rate = GetMinimumFeeRate(wallet, base_cc, /*feeCalc=*/nullptr);
     if (custom_fee_rate.has_value()) {
+        // Bound fee_rate against signed int64_t overflow in CFeeRate::GetFee (P3-M6)
+        // and wallet max tx fee sanity ceiling.
+        constexpr CAmount MAX_MIGRATION_FEE_RATE_PER_K{COIN};
+        if (custom_fee_rate->GetFeePerK() > MAX_MIGRATION_FEE_RATE_PER_K) {
+            return MakeError(QuantumMigrationError::INVALID_PARAMETER,
+                             strprintf("fee_rate (%s) exceeds maximum allowed migration fee rate (%s)",
+                                       custom_fee_rate->ToString(FeeEstimateMode::SAT_VB),
+                                       CFeeRate{MAX_MIGRATION_FEE_RATE_PER_K}.ToString(FeeEstimateMode::SAT_VB)));
+        }
         if (*custom_fee_rate < fee_rate) {
             return MakeError(QuantumMigrationError::INVALID_PARAMETER,
                              strprintf("fee_rate (%s) is below wallet minimum (%s)",
@@ -221,6 +231,22 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
         bool exposed;
     };
 
+    // Reserve header + SegWit marker + 1 P2WPQH output (43B * 4 = 172 WU) + CompactSize safety margin.
+    constexpr int64_t BASE_TX_OVERHEAD_WU{512};
+    // Spending a P2WPQH output requires ~2,016 vB (7,897 witness bytes + 41 base bytes).
+    constexpr int64_t P2WPQH_SPEND_VBYTES{2016};
+    const CScript sample_pq_spk = CScript{} << OP_2 << std::vector<unsigned char>(32, 0x00);
+    const CAmount pq_dust = std::max(
+        GetDustThreshold(CTxOut{0, sample_pq_spk}, wallet.chain().relayDustFee()),
+        wallet.chain().relayMinFee().GetFee(P2WPQH_SPEND_VBYTES) + 1);
+
+    QuantumMigrationOutcome outcome;
+    auto& res = outcome.result;
+    res.dry_run = dry_run;
+    res.mode = mode;
+    res.fee_rate_sat_vb = static_cast<double>(fee_rate.GetFeePerK()) / 1000.0;
+    res.max_tx_weight = max_tx_weight;
+
     const std::set<CScript> spent_scripts = CollectWalletSpentScripts(wallet);
     CoinFilterParams filter;
     filter.only_spendable = true;
@@ -233,10 +259,19 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
         if (!out.safe) continue;
         const auto cls = ClassifyUtxoExposure(wallet, out.txout.scriptPubKey, spent_scripts);
         if (cls != UtxoExposure::LEGACY_EXPOSED && cls != UtxoExposure::LEGACY_HASHED) continue;
+        const bool is_exp = (cls == UtxoExposure::LEGACY_EXPOSED);
+        if ((mode == "exposed_first" && !is_exp) || (mode == "hashed_only" && is_exp)) continue;
         const int vbytes = out.input_bytes > 0 ? out.input_bytes : 150;
         // Conservative 4x weight factor plus small margin for DER signature variance (2 bytes = 8 WU)
         const int64_t est_w = int64_t{vbytes} * WITNESS_SCALE_FACTOR + 8;
-        Candidate c{out.outpoint, out.txout.nValue, est_w, cls == UtxoExposure::LEGACY_EXPOSED};
+        const int64_t est_in_vb = (est_w + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+        // Filter negative-effective-value dust inputs and oversized single inputs upfront (P3-M5)
+        // so attacker dust cannot drain fees from profitable batches or stall batching.
+        if (out.txout.nValue <= fee_rate.GetFee(est_in_vb) || BASE_TX_OVERHEAD_WU + est_w > max_tx_weight) {
+            ++res.skipped_dust_inputs;
+            continue;
+        }
+        Candidate c{out.outpoint, out.txout.nValue, est_w, is_exp};
         if (c.exposed) {
             exposed_cands.push_back(c);
         } else {
@@ -262,11 +297,6 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
         selected.insert(selected.end(), hashed_cands.begin(), hashed_cands.end());
     }
 
-    // Reserve header + SegWit marker + 1 P2WPQH output (43B * 4 = 172 WU) + CompactSize safety margin.
-    constexpr int64_t BASE_TX_OVERHEAD_WU{512};
-    const CScript sample_pq_spk = CScript{} << OP_2 << std::vector<unsigned char>(32, 0x00);
-    const CAmount pq_dust = GetDustThreshold(CTxOut{0, sample_pq_spk}, CFeeRate{DUST_RELAY_TX_FEE});
-
     std::vector<std::vector<Candidate>> batches;
     std::vector<Candidate> cur;
     int64_t cur_weight = BASE_TX_OVERHEAD_WU;
@@ -283,12 +313,33 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
         batches.push_back(std::move(cur));
     }
 
-    QuantumMigrationOutcome outcome;
-    auto& res = outcome.result;
-    res.dry_run = dry_run;
-    res.mode = mode;
-    res.fee_rate_sat_vb = static_cast<double>(fee_rate.GetFeePerK()) / 1000.0;
-    res.max_tx_weight = max_tx_weight;
+    auto format_broadcast_suffix = [&]() -> std::string {
+        if (res.batches.empty()) return {};
+        std::string txlist;
+        for (const auto& b : res.batches) {
+            if (!b.txid) continue;
+            if (!txlist.empty()) txlist += ", ";
+            txlist += *b.txid;
+        }
+        return txlist.empty() ? std::string{} : (" (already broadcast txids: " + txlist + ")");
+    };
+
+    // Pre-check estimated fees against wallet max tx fee before broadcasting batch 0 (P3-M5).
+    for (const auto& batch : batches) {
+        CAmount batch_in{0};
+        int64_t batch_w{BASE_TX_OVERHEAD_WU};
+        for (const Candidate& c : batch) {
+            batch_in += c.value;
+            batch_w += c.est_weight;
+        }
+        const int64_t est_vb = (batch_w + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+        const CAmount est_fee = fee_rate.GetFee(est_vb);
+        if (batch_in > est_fee + pq_dust && est_fee > wallet.m_default_max_tx_fee) {
+            return MakeError(QuantumMigrationError::WALLET_ERROR,
+                             strprintf("Estimated migration batch fee (%s) exceeds -maxtxfee (%s)",
+                                       FormatMoney(est_fee), FormatMoney(wallet.m_default_max_tx_fee)));
+        }
+    }
 
     for (const auto& batch : batches) {
         CAmount batch_in{0};
@@ -317,9 +368,11 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
             binfo.output_value = batch_in - est_fee;
             binfo.weight = batch_w;
         } else {
-            const auto op_dest = wallet.GetNewDestination(OutputType::BECH32_PQ, "pq-migration");
+            ReserveDestination reservedest(&wallet, OutputType::BECH32_PQ);
+            const auto op_dest = reservedest.GetReservedDestination(/*internal=*/false);
             if (!op_dest) {
-                return MakeError(QuantumMigrationError::KEYPOOL_RAN_OUT, util::ErrorString(op_dest).original);
+                return MakeError(QuantumMigrationError::KEYPOOL_RAN_OUT,
+                                 util::ErrorString(op_dest).original + format_broadcast_suffix());
             }
             CCoinControl cc;
             cc.m_allow_other_inputs = false;
@@ -333,16 +386,23 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
             };
             auto created = CreateTransaction(wallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
             if (!created) {
-                return MakeError(QuantumMigrationError::INSUFFICIENT_FUNDS, util::ErrorString(created).original);
+                return MakeError(QuantumMigrationError::INSUFFICIENT_FUNDS,
+                                 util::ErrorString(created).original + format_broadcast_suffix());
             }
             const CTransactionRef& tx = created->tx;
             const int64_t actual_w = GetTransactionWeight(*tx);
             if (actual_w > max_tx_weight) {
                 return MakeError(QuantumMigrationError::WALLET_ERROR,
                                  strprintf("Signed migration batch weight (%lld WU) exceeds max_tx_weight (%lld WU)",
-                                           actual_w, max_tx_weight));
+                                           actual_w, max_tx_weight) + format_broadcast_suffix());
             }
             const CAmount actual_fee = created->fee;
+            if (batch_in - actual_fee < pq_dust) {
+                return MakeError(QuantumMigrationError::INSUFFICIENT_FUNDS,
+                                 "Signed migration output value would be below economic P2WPQH dust threshold" + format_broadcast_suffix());
+            }
+            reservedest.KeepDestination();
+            wallet.SetAddressBook(*op_dest, "pq-migration", AddressPurpose::RECEIVE);
             mapValue_t map_value;
             map_value["comment"] = "quantum-migration:" + cls_str;
             wallet.CommitTransaction(tx, std::move(map_value), /*orderForm=*/{});

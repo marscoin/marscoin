@@ -2499,11 +2499,11 @@ bool DescriptorScriptPubKeyMan::SetupPQDescriptorGeneration(WalletBatch& batch, 
         return false;
     }
 
-    std::string desc_str{strprintf("wpq(%s/%uh/0h/%uh/*h)", pq::hd::EncodeNode(root), coin_type, internal ? 1 : 0)};
+    // Parse using only the public mpqid identifier so the secret root never touches a temporary string (P3-M3).
+    const std::string desc_str{strprintf("wpq(%s/%uh/0h/%uh/*h)", pq::hd::EncodeNodeId(pq::hd::NodeId(root)), coin_type, internal ? 1 : 0)};
     FlatSigningProvider keys;
     std::string error;
     std::unique_ptr<Descriptor> desc{Parse(desc_str, keys, error, /*require_checksum=*/false)};
-    memory_cleanse(desc_str.data(), desc_str.size());
     if (!desc) {
         throw std::runtime_error(std::string(__func__) + ": " + error);
     }

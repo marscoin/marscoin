@@ -5,8 +5,10 @@
 #include <addresstype.h>
 #include <chainparams.h>
 #include <consensus/rescue.h>
+#include <consensus/validation.h>
 #include <core_io.h>
 #include <crypto/pq_hd.h>
+#include <hash.h>
 #include <key.h>
 #include <key_io.h>
 #include <policy/feerate.h>
@@ -19,8 +21,10 @@
 #include <support/cleanse.h>
 #include <util/moneystr.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/context.h>
 #include <wallet/fees.h>
 #include <wallet/rpc/util.h>
 #include <wallet/scriptpubkeyman.h>
@@ -31,12 +35,29 @@
 #include <cstring>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace wallet {
 
 namespace {
+
+struct ScopedVecCleanse {
+    std::vector<unsigned char>& v;
+    ~ScopedVecCleanse()
+    {
+        if (!v.empty()) memory_cleanse(v.data(), v.size());
+    }
+};
+
+struct ScopedStrCleanse {
+    std::string& s;
+    ~ScopedStrCleanse()
+    {
+        if (!s.empty()) memory_cleanse(s.data(), s.size());
+    }
+};
 
 uint256 ParseWireHex256(const std::string& hex, const std::string& field_name)
 {
@@ -50,8 +71,9 @@ uint256 ParseWireHex256(const std::string& hex, const std::string& field_name)
 }
 
 //! Check whether `seed` matches any wpq() descriptor node ID held by `wallet`
-//! (checking root, m/107', m/107'/0', m/1', m/1'/0'). Used to block type 0x03
-//! seed rescues from paying back into a PQ wallet derived from the same seed (D-08).
+//! (checking root, m/coin', m/coin'/acct' for acct 0..15, and m/coin'/acct'/ch').
+//! Used to block type 0x03 seed rescues from paying back into a PQ wallet
+//! derived from the same seed (D-08).
 bool SeedMatchesWalletPQDescriptors(const CWallet& wallet, Span<const unsigned char> seed) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     const auto root = pq::hd::RootFromSeed(seed);
@@ -65,7 +87,7 @@ bool SeedMatchesWalletPQDescriptors(const CWallet& wallet, Span<const unsigned c
     for (uint32_t coin_type : {107U, 1U, 2U, 0U}) {
         if (const auto coin = pq::hd::DeriveChild(*root, coin_type | rescue::BIP32_HARDENED_BIT)) {
             push_id(*coin);
-            for (uint32_t acct = 0; acct < 4; ++acct) {
+            for (uint32_t acct = 0; acct < 16; ++acct) {
                 if (const auto a = pq::hd::DeriveChild(*coin, acct | rescue::BIP32_HARDENED_BIT)) {
                     push_id(*a);
                     for (uint32_t ch : {0U, 1U}) {
@@ -119,7 +141,9 @@ std::optional<std::vector<unsigned char>> ExtractType01Secret(const CWallet& wal
     if (kind == TxoutType::WITNESS_V0_SCRIPTHASH) {
         if (solutions.size() != 1 || solutions[0].size() != 32) return std::nullopt;
         CScript redeem;
-        if (!provider->GetCScript(CScriptID{uint160{Hash160(solutions[0])}}, redeem)) {
+        // Witness scripts are indexed in SigningProvider under RIPEMD160(SHA256(script)) == RIPEMD160(witness_program).
+        if (!provider->GetCScript(CScriptID{RIPEMD160(solutions[0])}, redeem) ||
+            redeem.empty() || redeem.size() > MAX_SCRIPT_SIZE) {
             return std::nullopt;
         }
         uint256 h;
@@ -130,9 +154,9 @@ std::optional<std::vector<unsigned char>> ExtractType01Secret(const CWallet& wal
     return std::nullopt;
 }
 
-//! Check whether `dest_spk` matches any of the first `lookahead` derived P2WPQH
-//! addresses of `seed` (guards even when dest belongs to an external wallet object!).
-bool DestMatchesSeedPQAddresses(Span<const unsigned char> seed, const CScript& dest_spk, uint32_t lookahead = 4)
+//! Check whether `dest_spk` matches derived P2WPQH addresses of `seed` (guards
+//! even when dest belongs to an external/unloaded wallet).
+bool DestMatchesSeedPQAddresses(Span<const unsigned char> seed, const CScript& dest_spk)
 {
     std::vector<std::vector<unsigned char>> sols;
     if (Solver(dest_spk, sols) != TxoutType::WITNESS_V2_PQ || sols.size() != 1 || sols[0].size() != 32) {
@@ -141,18 +165,24 @@ bool DestMatchesSeedPQAddresses(Span<const unsigned char> seed, const CScript& d
     const auto root = pq::hd::RootFromSeed(seed);
     if (!root) return false;
     const uint8_t param_id = static_cast<uint8_t>(pq::sphincs::ParameterSet::SLH_DSA_SHA2_128S);
-    for (uint32_t coin_type : {107U, 1U}) {
+    const uint32_t primary_coin = (Params().GetChainType() == ChainType::MAIN) ? 107U : 1U;
+    const uint32_t alt_coin = (primary_coin == 107U) ? 1U : 107U;
+    const std::pair<uint32_t, uint32_t> coin_lookaheads[] = {
+        {primary_coin, 16U},
+        {alt_coin, 4U},
+    };
+    for (const auto& [coin_type, lookahead] : coin_lookaheads) {
         for (bool change : {false, true}) {
             for (uint32_t idx = 0; idx < lookahead; ++idx) {
                 const auto path = pq::hd::KeyPath(coin_type, 0U, change, idx);
                 const auto leaf = pq::hd::DerivePath(*root, path);
                 if (!leaf) continue;
                 std::vector<unsigned char> pk, sk;
+                ScopedVecCleanse sk_guard{sk};
                 std::string err;
                 if (!pq::hd::DeriveKeypair(*leaf, pq::sphincs::ParameterSet::SLH_DSA_SHA2_128S, pk, sk, err)) {
                     continue;
                 }
-                memory_cleanse(sk.data(), sk.size());
                 uint256 prog;
                 CSHA256().Write(&param_id, 1).Write(pk.data(), pk.size()).Finalize(prog.data());
                 if (std::memcmp(prog.data(), sols[0].data(), 32) == 0) {
@@ -391,8 +421,8 @@ RPCHelpMan buildrescueplan()
                 }
                 for (size_t i = 0; i < arr.size(); ++i) {
                     const CFeeRate r{AmountFromValue(arr[i], /*decimals=*/3)};
-                    if (r.GetFeePerK() <= 0) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "fee_rates entries must be positive");
+                    if (r.GetFeePerK() <= 0 || r.GetFeePerK() > COIN) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "fee_rates entries must be positive and at most 100000 sat/vB (1 MARS/kvB)");
                     }
                     fee_rates.push_back(r);
                     rates_out.push_back(static_cast<double>(r.GetFeePerK()) / 1000.0);
@@ -404,12 +434,63 @@ RPCHelpMan buildrescueplan()
                 }
             }
 
+            // Validate node/seed secret and run the cross-wallet D-08 guard BEFORE acquiring
+            // pwallet->cs_wallet so we never nest multiple wallet locks and always cleanse
+            // secret material via RAII on all exit paths.
+            uint8_t parsed_sid = rescue::SECRET_KEY;
+            std::vector<unsigned char> parsed_secret;
+            ScopedVecCleanse parsed_secret_guard{parsed_secret};
+            if (stype_str != "key") {
+                if (!options.exists("secret_hex")) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "secret_hex is required for secret_type=\"" + stype_str + "\"");
+                }
+                std::string shex = options["secret_hex"].get_str();
+                ScopedStrCleanse shex_guard{shex};
+                if (!IsHex(shex)) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "secret_hex must be valid hex");
+                }
+                parsed_secret = ParseHex(shex);
+                parsed_sid = (stype_str == "node") ? rescue::SECRET_BIP32_NODE : rescue::SECRET_BIP32_SEED;
+                if (parsed_sid == rescue::SECRET_BIP32_NODE && parsed_secret.size() != rescue::BIP32_NODE_SECRET_SIZE) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "type 0x02 node secret_hex must be exactly 64 bytes (key || chaincode)");
+                }
+                if (parsed_sid == rescue::SECRET_BIP32_SEED) {
+                    if (parsed_secret.size() < rescue::MIN_SEED_SIZE || parsed_secret.size() > rescue::MAX_SEED_SIZE) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "type 0x03 seed secret_hex must be 16..64 bytes");
+                    }
+                    // CRITICAL SAFETY GUARD (D-08 / WO-015):
+                    // Revealing a BIP32 seed exposes wpq() PQ HD keys derived from that same seed!
+                    // Inspect ALL loaded wallets (not just the RPC target wallet) as well as
+                    // direct key derivation for unloaded/external destinations.
+                    bool same_seed_wallet = false;
+                    WalletContext& wallet_ctx = EnsureWalletContext(request.context);
+                    for (const std::shared_ptr<CWallet>& w : GetWallets(wallet_ctx)) {
+                        LOCK(w->cs_wallet);
+                        if (w->IsMine(dest_spk) != ISMINE_NO && SeedMatchesWalletPQDescriptors(*w, parsed_secret)) {
+                            same_seed_wallet = true;
+                            break;
+                        }
+                    }
+                    if (same_seed_wallet || DestMatchesSeedPQAddresses(parsed_secret, dest_spk)) {
+                        throw JSONRPCError(RPC_WALLET_ERROR,
+                            "REFUSED: type 0x03 seed rescue reveals your master seed and compromises wpq() addresses "
+                            "derived from the same seed. Provide a dest_pq_address from a DIFFERENT-SEED wallet, "
+                            "or use secret_type=\"node\" (0x02) instead.");
+                    }
+                }
+                if (!options.exists("input_paths") || !options["input_paths"].isObject()) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "input_paths object mapping \"txid:vout\" -> [uint32...] is required for node/seed rescue");
+                }
+            }
+
             pwallet->BlockUntilSyncedToCurrentChain();
             LOCK(pwallet->cs_wallet);
             EnsureWalletIsUnlocked(*pwallet);
 
             const Consensus::Params& cp = Params().GetConsensus();
-            const CAmount pq_dust = GetDustThreshold(CTxOut{0, dest_spk}, CFeeRate{DUST_RELAY_TX_FEE});
+            const CAmount pq_dust = std::max(
+                GetDustThreshold(CTxOut{0, dest_spk}, pwallet->chain().relayDustFee()),
+                pwallet->chain().relayMinFee().GetFee(2016) + 1);
 
             CoinFilterParams filter;
             filter.only_spendable = true;
@@ -418,16 +499,25 @@ RPCHelpMan buildrescueplan()
             const auto avail = AvailableCoins(*pwallet, nullptr, std::nullopt, filter);
 
             struct PlanGroup {
-                uint8_t secret_type;
+                uint8_t secret_type{0};
                 std::vector<unsigned char> secret;
                 std::vector<COutput> inputs;
                 std::vector<std::vector<uint32_t>> paths;
+                PlanGroup() = default;
+                PlanGroup(PlanGroup&&) noexcept = default;
+                PlanGroup& operator=(PlanGroup&&) noexcept = default;
+                ~PlanGroup()
+                {
+                    if (!secret.empty()) memory_cleanse(secret.data(), secret.size());
+                }
             };
             std::vector<PlanGroup> groups;
+            bool warn_derivation_scope = (stype_str == "seed");
 
             if (stype_str == "key") {
                 std::map<std::vector<unsigned char>, PlanGroup> by_secret;
                 for (const COutput& out : avail.All()) {
+                    if (!out.safe) continue;
                     if (!rescue::IsLegacyScriptRequiringRescue(out.txout.scriptPubKey)) continue;
                     const auto sec = ExtractType01Secret(*pwallet, out.txout.scriptPubKey);
                     if (!sec) continue;
@@ -442,68 +532,58 @@ RPCHelpMan buildrescueplan()
                     groups.push_back(std::move(g));
                 }
             } else {
-                if (!options.exists("secret_hex")) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "secret_hex is required for secret_type=\"" + stype_str + "\"");
-                }
-                const std::string shex = options["secret_hex"].get_str();
-                if (!IsHex(shex)) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "secret_hex must be valid hex");
-                }
-                std::vector<unsigned char> secret = ParseHex(shex);
-                const uint8_t sid = (stype_str == "node") ? rescue::SECRET_BIP32_NODE : rescue::SECRET_BIP32_SEED;
-                if (sid == rescue::SECRET_BIP32_NODE && secret.size() != rescue::BIP32_NODE_SECRET_SIZE) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "type 0x02 node secret_hex must be exactly 64 bytes (key || chaincode)");
-                }
-                if (sid == rescue::SECRET_BIP32_SEED) {
-                    if (secret.size() < rescue::MIN_SEED_SIZE || secret.size() > rescue::MAX_SEED_SIZE) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "type 0x03 seed secret_hex must be 16..64 bytes");
-                    }
-                    // CRITICAL SAFETY GUARD (D-08 / WO-015):
-                    // Revealing a BIP32 seed exposes wpq() PQ HD keys derived from that same seed!
-                    const bool same_wallet_dest = pwallet->IsMine(dest_spk) != ISMINE_NO;
-                    if ((same_wallet_dest && SeedMatchesWalletPQDescriptors(*pwallet, secret)) ||
-                        DestMatchesSeedPQAddresses(secret, dest_spk)) {
-                        memory_cleanse(secret.data(), secret.size());
-                        throw JSONRPCError(RPC_WALLET_ERROR,
-                            "REFUSED: type 0x03 seed rescue reveals your master seed and compromises wpq() addresses "
-                            "derived from the same seed. Provide a dest_pq_address from a DIFFERENT-SEED wallet, "
-                            "or use secret_type=\"node\" (0x02) instead.");
-                    }
-                }
-                if (!options.exists("input_paths") || !options["input_paths"].isObject()) {
-                    memory_cleanse(secret.data(), secret.size());
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "input_paths object mapping \"txid:vout\" -> [uint32...] is required for node/seed rescue");
-                }
                 const UniValue& ipaths = options["input_paths"];
                 PlanGroup g;
-                g.secret_type = sid;
-                g.secret = std::move(secret);
+                g.secret_type = parsed_sid;
+                g.secret = std::move(parsed_secret);
                 size_t dummy_steps = 0;
+                std::set<std::string> matched_keys;
                 for (const COutput& out : avail.All()) {
+                    if (!out.safe) continue;
                     const std::string key = strprintf("%s:%u", out.outpoint.hash.GetHex(), out.outpoint.n);
                     if (!ipaths.exists(key)) continue;
                     const auto& parr = ipaths[key].get_array();
                     std::vector<uint32_t> path;
                     path.reserve(parr.size());
+                    size_t hardened_steps = 0;
                     for (size_t k = 0; k < parr.size(); ++k) {
-                        path.push_back(parr[k].getInt<uint32_t>());
+                        const uint32_t step = parr[k].getInt<uint32_t>();
+                        if ((step & rescue::BIP32_HARDENED_BIT) != 0) ++hardened_steps;
+                        path.push_back(step);
                     }
-                    if (!rescue::VerifyDerivationSecretMatch(sid, g.secret, path, out.txout.scriptPubKey, dummy_steps)) {
-                        memory_cleanse(g.secret.data(), g.secret.size());
+                    if (!rescue::VerifyDerivationSecretMatch(parsed_sid, g.secret, path, out.txout.scriptPubKey, dummy_steps)) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "path for " + key + " does not derive the spent output (or lacks a hardened step for type 0x02)");
                     }
+                    if (hardened_steps > 1 || path.size() > 1) {
+                        warn_derivation_scope = true;
+                    }
+                    matched_keys.insert(key);
                     g.inputs.push_back(out);
                     g.paths.push_back(std::move(path));
                 }
+                std::vector<std::string> unmatched_keys;
+                for (const std::string& k : ipaths.getKeys()) {
+                    if (matched_keys.find(k) == matched_keys.end()) {
+                        unmatched_keys.push_back(k);
+                    }
+                }
+                if (!unmatched_keys.empty()) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER,
+                        "input_paths contained outpoint(s) that are not available safe spendable UTXOs in this wallet: " +
+                        util::Join(unmatched_keys, ", "));
+                }
                 if (!g.inputs.empty()) {
                     groups.push_back(std::move(g));
-                } else {
-                    memory_cleanse(g.secret.data(), g.secret.size());
                 }
             }
 
             UniValue plans_arr(UniValue::VARR);
             for (PlanGroup& g : groups) {
+                if (g.inputs.size() > rescue::MAX_CLAIMS_PER_TX) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER,
+                        strprintf("Rescue plan group has %u inputs, exceeding MAX_CLAIMS_PER_TX (%u); split inputs across multiple plans",
+                                  g.inputs.size(), rescue::MAX_CLAIMS_PER_TX));
+                }
                 CAmount total_in = 0;
                 int64_t inputs_vb = 0;
                 std::map<COutPoint, Coin> coins_map;
@@ -516,11 +596,24 @@ RPCHelpMan buildrescueplan()
                     indices.push_back(static_cast<uint32_t>(i));
                 }
 
-                // Estimate MRR output byte size with worst-case proof depth for fee_rates.size().
+                // Estimate exact MRR payload & multi-chunk OP_RETURN output size with worst-case proof depth.
                 size_t est_depth = 0;
                 while ((size_t{1} << est_depth) < fee_rates.size()) ++est_depth;
-                const size_t est_mrr_bytes = 24 + g.secret.size() + est_depth * 32 + g.inputs.size() * (g.secret_type == rescue::SECRET_KEY ? 4 : 36);
-                const int64_t est_tx_vb = 12 + inputs_vb + 43 + static_cast<int64_t>(est_mrr_bytes + 16);
+                size_t est_path_bytes = 0;
+                for (const auto& p : g.paths) {
+                    est_path_bytes += 1 + 4 * p.size();
+                }
+                const size_t est_payload_bytes =
+                    4 + 3 + 1 + 3 + g.secret.size() + 1 + est_depth * 32 + 3 + g.inputs.size() * 4 + est_path_bytes;
+                if (est_payload_bytes > rescue::MAX_MRR_PAYLOAD_SIZE) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER,
+                        strprintf("Estimated MRR reveal payload (%u B) exceeds MAX_MRR_PAYLOAD_SIZE (%u B); reduce inputs per plan",
+                                  est_payload_bytes, rescue::MAX_MRR_PAYLOAD_SIZE));
+                }
+                const size_t est_chunks = (est_payload_bytes + MAX_SCRIPT_ELEMENT_SIZE - 1) / MAX_SCRIPT_ELEMENT_SIZE;
+                const size_t est_mrr_script = 1 + est_payload_bytes + est_chunks * 3;
+                const size_t est_mrr_out_bytes = 8 + 3 + est_mrr_script;
+                const int64_t est_tx_vb = 12 + inputs_vb + 43 + static_cast<int64_t>(est_mrr_out_bytes);
 
                 struct Draft {
                     size_t tier;
@@ -548,7 +641,6 @@ RPCHelpMan buildrescueplan()
                     leaves.push_back(d);
                 }
                 if (drafts.empty()) {
-                    memory_cleanse(g.secret.data(), g.secret.size());
                     continue;
                 }
 
@@ -570,14 +662,35 @@ RPCHelpMan buildrescueplan()
                     rescue::RescueClaim cl;
                     cl.type = g.secret_type;
                     cl.secret = g.secret;
+                    ScopedVecCleanse cl_sec_guard{cl.secret};
                     cl.merkle_proof = proof;
                     cl.input_indices = indices;
                     cl.paths = g.paths;
-                    const auto payload = rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&cl, 1});
+                    auto payload = rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&cl, 1});
+                    ScopedVecCleanse payload_guard{payload};
+                    if (payload.size() > rescue::MAX_MRR_PAYLOAD_SIZE) {
+                        throw JSONRPCError(RPC_WALLET_ERROR,
+                            strprintf("Encoded MRR reveal payload (%u B) exceeds MAX_MRR_PAYLOAD_SIZE (%u B); reduce inputs per plan",
+                                      payload.size(), rescue::MAX_MRR_PAYLOAD_SIZE));
+                    }
                     dr.mtx.vout.emplace_back(0, rescue::BuildRevealScript(payload));
+                    struct ScopedScriptCleanse {
+                        CScript& s;
+                        ~ScopedScriptCleanse()
+                        {
+                            if (!s.empty()) memory_cleanse(s.data(), s.size());
+                        }
+                    } mrr_script_guard{dr.mtx.vout.back().scriptPubKey};
 
                     std::map<int, bilingual_str> input_errors;
                     const bool complete = pwallet->SignTransaction(dr.mtx, coins_map, SIGHASH_ALL, input_errors);
+                    const CTransaction signed_tx{dr.mtx};
+                    const int64_t tx_weight = GetTransactionWeight(signed_tx);
+                    if (tx_weight > MAX_STANDARD_TX_WEIGHT) {
+                        throw JSONRPCError(RPC_WALLET_ERROR,
+                            strprintf("Signed rescue reveal transaction weight (%lld WU) exceeds MAX_STANDARD_TX_WEIGHT (%d WU); reduce inputs per plan",
+                                      tx_weight, MAX_STANDARD_TX_WEIGHT));
+                    }
 
                     UniValue vobj(UniValue::VOBJ);
                     vobj.pushKV("tier", static_cast<int64_t>(dr.tier));
@@ -586,11 +699,9 @@ RPCHelpMan buildrescueplan()
                     vobj.pushKV("output_value", ValueFromAmount(dr.out_val));
                     vobj.pushKV("reveal_digest", HexStr(dr.digest));
                     vobj.pushKV("complete", complete);
-                    vobj.pushKV("hex", EncodeHexTx(CTransaction{dr.mtx}));
+                    vobj.pushKV("hex", EncodeHexTx(signed_tx));
                     variants.push_back(std::move(vobj));
                 }
-
-                memory_cleanse(g.secret.data(), g.secret.size());
 
                 UniValue pobj(UniValue::VOBJ);
                 pobj.pushKV("secret_type_id", static_cast<int>(g.secret_type));
@@ -605,11 +716,17 @@ RPCHelpMan buildrescueplan()
                 plans_arr.push_back(std::move(pobj));
             }
 
+            std::string warning_msg =
+                "KEEP THIS PLAN SECRET until commitment reaches maturity (commit_height + D); signed reveal hex embeds secret X.";
+            if (warn_derivation_scope) {
+                warning_msg += " When rescuing via BIP32 node (0x02) or seed (0x03), avoid committing a separate child-node AID on the same subtree and ensure all reveal transactions for this AID confirm within the grace window (W) of the first reveal.";
+            }
+
             UniValue res(UniValue::VOBJ);
             res.pushKV("version", 1);
             res.pushKV("destination", dest_str);
             res.pushKV("secret_type", stype_str);
-            res.pushKV("warning", "KEEP THIS PLAN SECRET until commitment reaches maturity (commit_height + D); signed reveal hex embeds secret X.");
+            res.pushKV("warning", warning_msg);
             res.pushKV("fee_rates_sat_vb", std::move(rates_out));
             res.pushKV("plans", std::move(plans_arr));
             return res;
@@ -674,12 +791,19 @@ RPCHelpMan broadcastrescuereveal()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "plan must contain a \"plans\" or \"variants\" array");
             }
 
-            UniValue txids(UniValue::VARR);
+            // Pre-validate and decode ALL reveal transactions before broadcasting the first one
+            // so a malformed later entry never causes partial reveal broadcast (P1-L1).
+            std::vector<CTransactionRef> txs;
+            txs.reserve(entries.size());
             for (const UniValue* entry : entries) {
+                if (!entry->isObject() || !entry->exists("variants") || !(*entry)["variants"].isArray()) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "each plan entry must be an object containing a \"variants\" array");
+                }
                 const UniValue& vars = (*entry)["variants"];
                 const UniValue* chosen = nullptr;
                 for (size_t i = 0; i < vars.size(); ++i) {
-                    if (vars[i].exists("tier") && vars[i]["tier"].getInt<int64_t>() == fee_tier) {
+                    if (vars[i].isObject() && vars[i].exists("tier") && vars[i]["tier"].isNum() &&
+                        vars[i]["tier"].getInt<int64_t>() == fee_tier) {
                         chosen = &vars[i];
                         break;
                     }
@@ -687,16 +811,30 @@ RPCHelpMan broadcastrescuereveal()
                 if (!chosen) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("fee_tier %lld not found in plan variants", fee_tier));
                 }
+                if (!chosen->exists("hex") || !(*chosen)["hex"].isStr()) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "selected variant is missing a \"hex\" string");
+                }
                 CMutableTransaction mtx;
                 if (!DecodeHexTx(mtx, (*chosen)["hex"].get_str())) {
                     throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Failed to decode reveal transaction hex");
                 }
-                const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+                txs.push_back(MakeTransactionRef(std::move(mtx)));
+            }
+
+            UniValue txids(UniValue::VARR);
+            std::vector<std::string> broadcast_txids;
+            for (const CTransactionRef& tx : txs) {
                 std::string err_str;
                 if (!pwallet->chain().broadcastTransaction(tx, DEFAULT_TRANSACTION_MAXFEE, /*relay=*/true, err_str)) {
+                    if (!broadcast_txids.empty()) {
+                        err_str += strprintf(" (already broadcast %u/%u tx(s): %s)",
+                                             broadcast_txids.size(), txs.size(), util::Join(broadcast_txids, ", "));
+                    }
                     throw JSONRPCError(RPC_VERIFY_REJECTED, err_str);
                 }
-                txids.push_back(tx->GetHash().GetHex());
+                const std::string txid_hex = tx->GetHash().GetHex();
+                broadcast_txids.push_back(txid_hex);
+                txids.push_back(txid_hex);
             }
 
             UniValue res(UniValue::VOBJ);

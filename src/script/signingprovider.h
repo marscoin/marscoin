@@ -9,6 +9,7 @@
 #include <addresstype.h>
 #include <attributes.h>
 #include <crypto/pq_hd.h>
+#include <support/cleanse.h>
 #include <key.h>
 #include <pubkey.h>
 #include <script/keyorigin.h>
@@ -218,11 +219,25 @@ public:
     bool GetPQNode(const uint256& node_id, pq::hd::Node& node) const override;
 };
 
-/** PQ key data: param_set_id, pubkey, privkey */
+/** PQ key data: param_set_id, pubkey, privkey (cleansed on destruction — P3-M3) */
 struct PQKeyData {
-    uint8_t param_set_id;
+    uint8_t param_set_id{0};
     std::vector<unsigned char> pubkey;
     std::vector<unsigned char> privkey;
+
+    PQKeyData() = default;
+    PQKeyData(uint8_t id, std::vector<unsigned char> pk, std::vector<unsigned char> sk)
+        : param_set_id(id), pubkey(std::move(pk)), privkey(std::move(sk)) {}
+    PQKeyData(const PQKeyData&) = default;
+    PQKeyData& operator=(const PQKeyData&) = default;
+    PQKeyData(PQKeyData&&) noexcept = default;
+    PQKeyData& operator=(PQKeyData&&) noexcept = default;
+    ~PQKeyData()
+    {
+        if (!privkey.empty()) {
+            memory_cleanse(privkey.data(), privkey.size());
+        }
+    }
 };
 
 struct FlatSigningProvider final : public SigningProvider

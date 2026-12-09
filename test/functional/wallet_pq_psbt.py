@@ -17,10 +17,12 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from test_framework.psbt import PSBT, PSBT_IN_PROPRIETARY
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
     assert_greater_than,
+    assert_raises_rpc_error,
 )
 
 MARSPQ_HEX = b"MARSPQ".hex()
@@ -168,6 +170,50 @@ class WalletPQPSBTTest(BitcoinTestFramework):
             stxid = node.sendrawtransaction(f["hex"])
             self.log.info(f"PSBT sighash {mode}: broadcast {stxid}")
         self.generatetoaddress(node, 1, alice_miner)
+
+        # 4. P3-M4: Poisoned MARSPQ 0x02 partial signatures:
+        #    (a) Short/malformed value ignored by FillSignatureData -> finalizepsbt fails cleanly.
+        #    (b) Well-sized 7857B forged signature rejected by finalizepsbt and overwritten
+        #        cleanly by walletprocesspsbt(sign=True) with a valid signature.
+        u_pois = next(u for u in wa.listunspent() if u["amount"] >= Decimal("1.0"))
+        pois_dest = wa.getnewpqaddress()["address"]
+        pois_raw = node.createpsbt(
+            [{"txid": u_pois["txid"], "vout": u_pois["vout"]}],
+            [{pois_dest: u_pois["amount"] - Decimal("0.01")}],
+        )
+        pois_upd = node.utxoupdatepsbt(pois_raw)
+        # Attach Alice's genuine MARSPQ 0x01 pubkey first and extract its [id][pk] key payload
+        pois_pub = wa.walletprocesspsbt(pois_upd, False, "DEFAULT", True, False)["psbt"]
+        dec_pois = node.decodepsbt(pois_pub)
+        pub_prop = next(
+            prop for prop in dec_pois["inputs"][0]["proprietary"]
+            if prop["identifier"] == MARSPQ_HEX and prop["subtype"] == 1
+        )
+        # Proprietary key wire format: 0xfc || len("MARSPQ") || "MARSPQ" || subtype || keydata
+        prefix_01 = bytes([PSBT_IN_PROPRIETARY, len(b"MARSPQ")]) + b"MARSPQ" + b"\x01"
+        raw_pub_key = bytes.fromhex(pub_prop["key"])
+        assert raw_pub_key.startswith(prefix_01)
+        id_pk = raw_pub_key[len(prefix_01):]
+        assert_equal(len(id_pk), 33)
+        prop_sig_key = bytes([PSBT_IN_PROPRIETARY, len(b"MARSPQ")]) + b"MARSPQ" + b"\x02" + id_pk
+
+        # (a) Malformed 2-byte MARSPQ 0x02 value is ignored -> finalizepsbt cannot complete
+        p_short = PSBT.from_base64(pois_pub)
+        p_short.i[0].map[prop_sig_key] = b"\x01\xff"
+        assert_equal(node.finalizepsbt(p_short.to_base64())["complete"], False)
+
+        # (b) Forged 7857-byte MARSPQ 0x02 value must NOT finalize and MUST be overwritten when Alice signs
+        p_forged = PSBT.from_base64(pois_pub)
+        p_forged.i[0].map[prop_sig_key] = b"\x01" + b"\xaa" * SLH_128S_SIG_LEN
+        forged_b64 = p_forged.to_base64()
+        assert_equal(node.finalizepsbt(forged_b64)["complete"], False)
+        healed = wa.walletprocesspsbt(forged_b64, True, "DEFAULT", True, False)
+        assert_equal(healed["complete"], False)
+        fin_healed = node.finalizepsbt(healed["psbt"])
+        assert_equal(fin_healed["complete"], True)
+        healed_txid = node.sendrawtransaction(fin_healed["hex"])
+        healed_blk = self.generatetoaddress(node, 1, alice_miner)[0]
+        assert_greater_than(node.getrawtransaction(healed_txid, True, healed_blk)["confirmations"], 0)
 
         self.log.info("wallet_pq_psbt: ALL CHECKS PASSED")
 

@@ -4,6 +4,7 @@
 
 #include <psbt.h>
 
+#include <crypto/pq_sphincs.h>
 #include <node/types.h>
 #include <policy/policy.h>
 #include <script/signingprovider.h>
@@ -203,12 +204,22 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
     for (const auto& prop : m_proprietary) {
         std::vector<unsigned char> keydata;
         if (!ExtractMarsPQKeyData(prop, keydata)) continue;
-        if (prop.subtype == PSBT_MARSPQ_IN_PUBKEY && keydata.size() >= 2) {
-            sigdata.pq_pubkeys.emplace(std::move(keydata), prop.value);
-        } else if (prop.subtype == PSBT_MARSPQ_IN_PARTIAL_SIG && keydata.size() >= 2 &&
-                   prop.value.size() >= 2 && prop.value[0] == keydata[0]) {
-            // sig_payload already carries canonical [param_set_id][sig][optional sighash]
-            sigdata.pq_partial_sigs.emplace(std::move(keydata), prop.value);
+        if (prop.subtype == PSBT_MARSPQ_IN_PUBKEY && !keydata.empty()) {
+            const auto* info = pq::sphincs::GetParamSetInfo(keydata[0]);
+            if (info && keydata.size() == 1 + info->public_key_size) {
+                sigdata.pq_pubkeys.emplace(std::move(keydata), prop.value);
+            }
+        } else if (prop.subtype == PSBT_MARSPQ_IN_PARTIAL_SIG && !keydata.empty() && !prop.value.empty()) {
+            const auto* info = pq::sphincs::GetParamSetInfo(keydata[0]);
+            if (info && keydata.size() == 1 + info->public_key_size && prop.value[0] == keydata[0]) {
+                const size_t base_sig_len = 1 + info->signature_size;
+                const bool valid_len = (prop.value.size() == base_sig_len) ||
+                    (prop.value.size() == base_sig_len + 1 && IsValidPQHashType(prop.value.back()) && prop.value.back() != SIGHASH_DEFAULT);
+                if (valid_len) {
+                    // sig_payload carries canonical [param_set_id][sig][optional sighash]
+                    sigdata.pq_partial_sigs.emplace(std::move(keydata), prop.value);
+                }
+            }
         } else if (prop.subtype == PSBT_MARSPQ_IN_MULTISIG_DESC && keydata.empty() && !prop.value.empty()) {
             sigdata.pq_multisig_desc = prop.value;
         }

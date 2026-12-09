@@ -135,6 +135,29 @@ class WalletPQSafetyTest(BitcoinTestFramework):
         assert_equal(wallet.getaddressinfo(result["address"])["ismine"], True)
         self.assert_signs(wallet, self.pq_prevtx(result, 1))
 
+        # P3-M1: getdescriptorinfo reports hasprivatekeys=True for private wpq(mpqprv1...) descriptors.
+        priv_wpq = next(d["desc"] for d in wallet.listdescriptors(True)["descriptors"] if d["desc"].startswith("wpq("))
+        pub_wpq = next(d["desc"] for d in wallet.listdescriptors(False)["descriptors"] if d["desc"].startswith("wpq("))
+        assert_equal(node.getdescriptorinfo(priv_wpq)["hasprivatekeys"], True)
+        assert_equal(node.getdescriptorinfo(pub_wpq)["hasprivatekeys"], False)
+
+        # P2-3 / P3-H2: "bech32-pq" must return clean RPC errors (never assert/crash) in
+        # multisig, descriptor, and legacy address-type RPCs.
+        leg_pub = wallet.getaddressinfo(wallet.getnewaddress("", "legacy"))["pubkey"]
+        assert_raises_rpc_error(-5, "Unknown address type", node.createmultisig, 1, [leg_pub], "bech32-pq")
+        assert_raises_rpc_error(-5, "Unknown address type", wallet.getrawchangeaddress, "bech32-pq")
+        assert_raises_rpc_error(-5, "Unknown address type", wallet.createwalletdescriptor, "bech32-pq")
+        assert_raises_rpc_error(-8, "Use getnewpqaddress", wallet.getnewaddress, "", "bech32-pq")
+
+        # P3-H3: Legacy BDB wallets reject importaddress(bcrt1z...) and importmulti(wpq(mpqprv1...)).
+        if self.is_bdb_compiled():
+            node.createwallet("leg_pq_reject", descriptors=False)
+            wleg = node.get_wallet_rpc("leg_pq_reject")
+            assert_raises_rpc_error(-5, "cannot be imported into legacy wallets", wleg.importaddress, result["address"])
+            im_res = wleg.importmulti([{"desc": priv_wpq, "timestamp": "now", "range": [0, 1]}])
+            assert_equal(im_res[0]["success"], False)
+            node.unloadwallet("leg_pq_reject")
+
     def test_encryption(self, node):
         self.log.info("encryptwallet encrypts PQ keys already in the wallet")
         node.createwallet("pqenc")
@@ -178,11 +201,17 @@ class WalletPQSafetyTest(BitcoinTestFramework):
 
         self.log.info("With PQ inactive, the wallet refuses to create PQ addresses")
         assert_raises_rpc_error(-4, INACTIVE_ADDRESS_ERROR, wallet1.getnewpqaddress)
+        assert_raises_rpc_error(-8, "Use getnewpqaddress", wallet1.getnewaddress, "", "bech32-pq")
 
         self.log.info("With PQ inactive, the wallet refuses to send to PQ addresses")
         pq_address = node0.get_wallet_rpc("pq").getnewpqaddress()["address"]
         assert_raises_rpc_error(-6, INACTIVE_SEND_ERROR, wallet1.sendtoaddress, pq_address, 1)
         assert_raises_rpc_error(-4, INACTIVE_SEND_ERROR, wallet1.walletcreatefundedpsbt, [], [{pq_address: 1}])
+        # P3-H1: sendall, explicit PQ changeAddress, and change_type="bech32-pq" also blocked pre-H_pq!
+        assert_raises_rpc_error(-4, INACTIVE_SEND_ERROR, wallet1.sendall, [pq_address], None, None, 1)
+        leg1 = wallet1.getnewaddress("", "legacy")
+        assert_raises_rpc_error(-4, INACTIVE_SEND_ERROR, wallet1.walletcreatefundedpsbt, [], [{leg1: 1}], 0, {"changeAddress": pq_address})
+        assert_raises_rpc_error(-4, "Cannot use bech32-pq change", wallet1.walletcreatefundedpsbt, [], [{leg1: 1}], 0, {"change_type": "bech32-pq"})
 
         self.log.info("With PQ inactive, the wallet refuses to sign PQ inputs")
         node0.createwallet("pqbackup")
@@ -195,6 +224,13 @@ class WalletPQSafetyTest(BitcoinTestFramework):
         signed = restored.signrawtransactionwithwallet(self.spend_of(restored, prevtx), [prevtx])
         assert_equal(signed["complete"], False)
         assert INACTIVE_SIGN_ERROR in signed["errors"][0]["error"]
+        # P3-H1: walletprocesspsbt must also refuse to sign PQ inputs while PQ is inactive.
+        psbt_inact = node1.createpsbt([{"txid": prevtx["txid"], "vout": prevtx["vout"]}], [{leg1: Decimal("0.99")}])
+        from test_framework.psbt import PSBT, PSBT_IN_WITNESS_UTXO
+        from test_framework.messages import CTxOut, COIN
+        p = PSBT.from_base64(psbt_inact)
+        p.i[0].map[PSBT_IN_WITNESS_UTXO] = CTxOut(COIN, bytes.fromhex(prevtx["scriptPubKey"])).serialize()
+        assert_raises_rpc_error(-8, "Signer does not support PSBT", restored.walletprocesspsbt, p.to_base64(), True, "DEFAULT", True, False)
 
 
 if __name__ == '__main__':

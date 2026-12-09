@@ -208,7 +208,8 @@ void QuantumMigrationDialog::refreshStatusAndPreview()
         fmt(m_status.remaining_legacy_balance,
             m_status.legacy_exposed_utxo_count + m_status.legacy_hashed_utxo_count));
 
-    const double min_sat_vb = std::max(0.10, m_status.min_fee_rate_sat_vb);
+    // Round minimum fee rate UP to 2 decimals so QDoubleSpinBox never rounds below min_fee_rate (P3-L2).
+    const double min_sat_vb = std::max(0.10, std::ceil(m_status.min_fee_rate_sat_vb * 100.0) / 100.0);
     m_fee_rate_spin->blockSignals(true);
     m_fee_rate_spin->setMinimum(min_sat_vb);
     if (m_fee_rate_spin->value() < min_sat_vb || !m_custom_fee_check->isChecked()) {
@@ -384,13 +385,32 @@ void QuantumMigrationDialog::executeMigration()
         return;
     }
 
-    QApplication::setOverrideCursor(Qt::WaitCursor);
+    // Re-verify dry-run right after unlock to guard against UTXO/fee-rate TOCTOU drift
+    // before irreversible (no-RBF) broadcast (P3-L2).
+    const std::string mode = selectedMode();
+    const std::optional<CFeeRate> pinned_rate = selectedFeeRate();
+    const auto recheck = m_model->wallet().migrateToPQ(mode, /*dry_run=*/true, pinned_rate, int64_t{MAX_STANDARD_TX_WEIGHT});
+    if (!recheck ||
+        recheck->total_inputs != m_last_preview.total_inputs ||
+        recheck->total_input_value != m_last_preview.total_input_value ||
+        recheck->total_fee > m_last_preview.total_fee) {
+        QMessageBox::warning(
+            this,
+            tr("Migration Plan Changed"),
+            tr("Wallet UTXOs or fee rates changed while unlocking. The preview has been refreshed — please review and confirm again."));
+        refreshStatusAndPreview();
+        return;
+    }
+
+    struct OverrideCursorGuard {
+        OverrideCursorGuard() { QApplication::setOverrideCursor(Qt::WaitCursor); }
+        ~OverrideCursorGuard() { QApplication::restoreOverrideCursor(); }
+    } cursor_guard;
     auto res = m_model->wallet().migrateToPQ(
-        selectedMode(),
+        mode,
         /*dry_run=*/false,
-        selectedFeeRate(),
+        pinned_rate,
         int64_t{MAX_STANDARD_TX_WEIGHT});
-    QApplication::restoreOverrideCursor();
 
     if (!res) {
         QMessageBox::critical(

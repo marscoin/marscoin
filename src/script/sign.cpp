@@ -97,10 +97,14 @@ bool MutableTransactionSignatureCreator::CreatePQSig(const SigningProvider& prov
 {
     assert(sigversion == SigVersion::WITNESS_V2_PQ);
 
-    // Retrieve PQ private key from provider
-    uint8_t param_set_id;
+    // Retrieve PQ private key from provider (RAII-cleansed on all return paths — P3-M3)
+    uint8_t param_set_id{0};
     std::vector<unsigned char> pubkey;
     std::vector<unsigned char> privkey;
+    struct PrivKeyCleaner {
+        std::vector<unsigned char>& buf;
+        ~PrivKeyCleaner() { if (!buf.empty()) memory_cleanse(buf.data(), buf.size()); }
+    } privkey_cleaner{privkey};
     if (!provider.GetPQKey(program, param_set_id, pubkey, privkey)) {
         return false;
     }
@@ -522,13 +526,21 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
         // Post-quantum SLH-DSA witness stack: <sig_payload> <param_set_id> <pubkey>
         uint256 program(vSolutions[0]);
 
-        // 1. Check for an existing MARSPQ PSBT partial signature (subtype 0x02) matching `program`
-        //    so finalizepsbt works offline with DUMMY_SIGNING_PROVIDER (WO-018).
+        // 1. Check for an existing verified MARSPQ PSBT partial signature (subtype 0x02) matching
+        //    `program` so finalizepsbt works offline with DUMMY_SIGNING_PROVIDER (WO-018), while
+        //    rejecting poisoned/malformed partial sigs so legitimate signers can replace them (P3-M4).
         for (const auto& [id_pk, sig_payload] : sigdata.pq_partial_sigs) {
-            if (id_pk.size() < 2 || !pq::sphincs::IsSupportedParameterSet(id_pk[0])) continue;
+            if (id_pk.empty()) continue;
+            const auto* info = pq::sphincs::GetParamSetInfo(id_pk[0]);
+            if (!info || id_pk.size() != 1 + info->public_key_size) continue;
+            const size_t base_sig_len = 1 + info->signature_size;
+            const bool valid_len = (sig_payload.size() == base_sig_len) ||
+                (sig_payload.size() == base_sig_len + 1 && IsValidPQHashType(sig_payload.back()) && sig_payload.back() != SIGHASH_DEFAULT);
+            if (!valid_len || sig_payload[0] != id_pk[0]) continue;
             uint256 candidate;
             CSHA256().Write(id_pk.data(), id_pk.size()).Finalize(candidate.begin());
-            if (candidate == program) {
+            if (candidate == program &&
+                creator.Checker().CheckPQSignature(sig_payload, id_pk[0], Span<const unsigned char>{id_pk.data() + 1, id_pk.size() - 1}, nullptr)) {
                 ret.push_back(sig_payload);
                 ret.push_back({id_pk[0]});
                 ret.emplace_back(id_pk.begin() + 1, id_pk.end());

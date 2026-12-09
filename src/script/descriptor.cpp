@@ -2115,7 +2115,9 @@ public:
     {
         pq::hd::Node node;
         if (!provider.GetPQNode(m_node_id, node)) return false;
-        out = Format(pq::hd::EncodeNode(node), m_apostrophe);
+        std::string encoded = pq::hd::EncodeNode(node);
+        out = Format(encoded, m_apostrophe);
+        memory_cleanse(encoded.data(), encoded.size());
         return true;
     }
 
@@ -2191,9 +2193,9 @@ std::unique_ptr<Descriptor> ParseWPQ(Span<const char>& sp, FlatSigningProvider& 
     auto split = Split(expr, '/');
     const std::string key_str(split[0].begin(), split[0].end());
     std::optional<uint256> node_id;
-    if (const std::optional<pq::hd::Node> node{pq::hd::DecodeNode(key_str)}) {
-        node_id = pq::hd::NodeId(*node);
-        out.pq_nodes.emplace(*node_id, *node);
+    std::optional<pq::hd::Node> decoded_node{pq::hd::DecodeNode(key_str)};
+    if (decoded_node) {
+        node_id = pq::hd::NodeId(*decoded_node);
     } else {
         node_id = pq::hd::DecodeNodeId(key_str);
     }
@@ -2225,6 +2227,13 @@ std::unique_ptr<Descriptor> ParseWPQ(Span<const char>& sp, FlatSigningProvider& 
     if (std::any_of(path.begin(), path.end(), [](uint32_t index) { return !(index & pq::hd::HARDENED); })) {
         error = "wpq(): every derivation step must be hardened";
         return nullptr;
+    }
+    if (!sp.empty()) {
+        error = "Expected end of string";
+        return nullptr;
+    }
+    if (decoded_node) {
+        out.pq_nodes.emplace(*node_id, *decoded_node);
     }
     return std::make_unique<WPQDescriptor>(*node_id, std::move(path), range, apostrophe || path_apostrophe);
 }

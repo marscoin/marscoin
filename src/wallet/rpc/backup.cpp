@@ -285,8 +285,8 @@ RPCHelpMan importaddress()
             if (fP2SH) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Cannot use the p2sh flag with an address - use a script instead");
             }
-            if (OutputTypeFromDestination(dest) == OutputType::BECH32M) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m addresses cannot be imported into legacy wallets");
+            if (const auto ot = OutputTypeFromDestination(dest); ot == OutputType::BECH32M || ot == OutputType::BECH32_PQ) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq addresses cannot be imported into legacy wallets");
             }
 
             pwallet->MarkDirty();
@@ -949,8 +949,8 @@ static UniValue ProcessImportLegacy(ImportData& import_data, std::map<CKeyID, CP
         if (!IsValidDestination(dest)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address \"" + output + "\"");
         }
-        if (OutputTypeFromDestination(dest) == OutputType::BECH32M) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m addresses cannot be imported into legacy wallets");
+        if (const auto ot = OutputTypeFromDestination(dest); ot == OutputType::BECH32M || ot == OutputType::BECH32_PQ) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq addresses cannot be imported into legacy wallets");
         }
         script = GetScriptForDestination(dest);
     } else {
@@ -1068,8 +1068,8 @@ static UniValue ProcessImportDescriptor(ImportData& import_data, std::map<CKeyID
     if (!parsed_desc) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, error);
     }
-    if (parsed_desc->GetOutputType() == OutputType::BECH32M) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m descriptors cannot be imported into legacy wallets");
+    if (const auto ot = parsed_desc->GetOutputType(); ot == OutputType::BECH32M || ot == OutputType::BECH32_PQ) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq descriptors cannot be imported into legacy wallets");
     }
 
     have_solving_data = parsed_desc->IsSolvable();

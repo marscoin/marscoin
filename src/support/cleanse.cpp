@@ -13,6 +13,7 @@
 
 void memory_cleanse(void *ptr, size_t len)
 {
+    if (len == 0) return;
 #if defined(WIN32)
     /* SecureZeroMemory is guaranteed not to be optimized out. */
     SecureZeroMemory(ptr, len);

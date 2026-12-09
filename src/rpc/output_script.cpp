@@ -133,8 +133,8 @@ static RPCHelpMan createmultisig()
                 std::optional<OutputType> parsed = ParseOutputType(request.params[2].get_str());
                 if (!parsed) {
                     throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[2].get_str()));
-                } else if (parsed.value() == OutputType::BECH32M) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "createmultisig cannot create bech32m multisig addresses");
+                } else if (parsed.value() == OutputType::BECH32M || parsed.value() == OutputType::BECH32_PQ) {
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "createmultisig cannot create bech32m or bech32-pq multisig addresses");
                 }
                 output_type = parsed.value();
             }
@@ -201,7 +201,7 @@ static RPCHelpMan getdescriptorinfo()
             result.pushKV("checksum", GetDescriptorChecksum(request.params[0].get_str()));
             result.pushKV("isrange", desc->IsRange());
             result.pushKV("issolvable", desc->IsSolvable());
-            result.pushKV("hasprivatekeys", provider.keys.size() > 0);
+            result.pushKV("hasprivatekeys", !provider.keys.empty() || !provider.pq_nodes.empty());
             return result;
         },
     };

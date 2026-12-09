@@ -88,6 +88,9 @@ class FeaturePQMigrationTest(BitcoinTestFramework):
         assert_equal(st["legacy_hashed_utxo_count"], 8)
         assert_equal(st["remaining_legacy_balance"], Decimal("12.0"))
 
+        # P3-M6: extreme fee_rate must return clean RPC error (no int64 overflow)
+        assert_raises_rpc_error(-8, "fee_rate", wm.migratetopq, "all", True, 100000000000)
+
         # Dry run default (exposed_first) must not move funds
         plan = wm.migratetopq()
         assert_equal(plan["dry_run"], True)
@@ -136,6 +139,19 @@ class FeaturePQMigrationTest(BitcoinTestFramework):
         assert_equal(st3["legacy_exposed_utxo_count"], 0)
         assert_equal(st3["legacy_hashed_utxo_count"], 0)
         assert_greater_than(st3["pq_balance"], Decimal("16.9"))
+
+        # P3-M5: uneconomical dust UTXO alongside a viable UTXO must be cleanly skipped
+        # instead of draining value or failing the entire sweep!
+        dust_addr = wm.getnewaddress("dust_leg", "legacy")
+        good_addr = wm.getnewaddress("good_leg", "legacy")
+        wf.sendtoaddress(dust_addr, Decimal("0.0001"))
+        wf.sendtoaddress(good_addr, Decimal("1.0"))
+        self.generatetoaddress(node, 1, miner_pq)
+        # At 1000 sat/vB, spending a P2PKH input costs ~148,000 sat >> 10,000 sat dust!
+        plan_dust = wm.migratetopq("all", True, 1000)
+        assert_equal(plan_dust["tx_count"], 1)
+        assert_equal(plan_dust["total_inputs"], 1)
+        assert_equal(plan_dust["total_input_value"], Decimal("1.0"))
 
         self.log.info("feature_pq_migration: ALL CHECKS PASSED")
 
