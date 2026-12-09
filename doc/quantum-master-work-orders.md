@@ -102,7 +102,7 @@ flowchart TD
 | **WO-003** | 🟡 | MQ-50b | **Draft PRs open w/ 1-click sweep UI** (`martianrepublic#28` `e7bd4a8` `215/215` tests; `MartianRepublicMobile#12` `bfda79aa` `47/47` tests); pending merge | 0 · Immediate | `martianrepublic`, `MarsWallet` | — | Immediate |
 | **WO-004** | 🟡 | MQ-50c | **Draft PRs open** (`electrum-mars#20` `a43358ce9` `113/113` tests; `marscoin-front#27` `c69dc25`); live donation rotation pending | 0 · Immediate | `electrum-mars`, website | — | Immediate |
 | **WO-005** | ✅ | MQ-50d | Dec 2026 exposure census (`3,618,648`: `46.09%` exposed, `25/25` spot checks, balance tiers, off-repo `310`-addr outreach JSON) | 0 · Immediate | `marscoin` | — | Immediate |
-| **WO-006** | ⬜ | MQ-44 | Update explorer Marsqnet copy, live SLH-DSA tx link & v1 note | 0 · Immediate | explorer, website | — | Immediate |
+| **WO-006** | 🟡 | MQ-44 | **Live explorer & faucet deployed** (`explore.marscoin.org/marsqnet/`); `marscoin-front#28` Draft PR open (`54ace41`) | 0 · Immediate | explorer, website | — | Immediate |
 | **WO-007** | ✅ | MQ-32 | Publish locked `v29.0` unbundled roadmap & crypto policy | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
 | **WO-008** | ✅ | MQ-14 | Table-driven `ParamSetInfo` (`0x01`), untagged hash & P2SH-v2 | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
 | **WO-009** | ✅ | — | Clean up `SCRIPT_VERIFY_WITNESS_V2` policy flags & comments | 1A · Soft Fork | `marscoin` | WO-001 | `H_pq` |
@@ -122,7 +122,7 @@ flowchart TD
 | **WO-023** | ✅ | MQ-27 | 8/8 CI jobs + Secret Scan green (`47694776866`: Linux/macOS Qt5, fuzz, KAT, 26 functional tests) | 1D · Verify | `marscoin` | WO-020, WO-021, WO-022 | `H_pq` |
 | **WO-024** | ✅ | MQ-28 | Full-block 4M PQ (`2,940` sigs) & `100k` `RescueDB` benchmark; `32M WU` ABWL rec. | 1D · Verify | `marscoin` | WO-023 | `H_pq` |
 | **WO-025** | 🟡 | MQ-05–09, 30, 57 | **7-day soak LIVE** (`2026-12-06→13`, `e9d399553f`); **`41,992`**, `41,025` RX epoch & `41,622` `MRC` **`mature: true`** | 1D · Verify | `marscoin` + ops | WO-023 | `H_pq` |
-| **WO-026** | 🟡 | MQ-29, MQ-33 | **Docs refreshed + audit brief added** (`doc/quantum-v29-audit-brief.md`); multi-AI & **1–2 wk spot-audit** queued | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
+| **WO-026** | 🟡 | MQ-29, MQ-33 | **Docs + 4-tier AI adversarial audit & 32/32 fixes done** (`doc/quantum-v29-ai-audit-2026-12.md`); **1–2 wk external spot-audit** queued | 1E · Mainnet | `marscoin` | WO-023, WO-024 | `H_pq` |
 | **WO-027** | ⬜ | MQ-34 | Merge latest `28.x`, set `H_pq = H_r = BIP34Height`, tag `v29.0.0` | 1E · Mainnet | `marscoin` + ops | WO-025, WO-026 | **Pre-Jan 1** |
 | **WO-028** | ⬜ | MQ-35a | `electrum-mars`: `slhdsa-c` C wheel + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `electrum-mars` | WO-008 | Sunset clock |
 | **WO-029** | ⬜ | MQ-35b | `MarsWallet`: `slhdsa-c` native/WASM + PQ HD `107'` + 1-click sweep | 2 · Ecosystem | `MarsWallet` | WO-008, WO-002 | Sunset clock |
@@ -147,7 +147,7 @@ flowchart TD
 | **WO-048** | ⬜ | — | `OP_CHECKTEMPLATEVERIFY` (BIP-119) hash-only covenants & clawback vaults | 6 · v30 Mars | `marscoin` | WO-047 | `v30.0` |
 | **WO-049** | ⬜ | — | Enable BIP-157/158 filters, refreshed `AssumeUTXO` & IBD witness pruning | 6 · v30 Mars | `marscoin`, The Seed | WO-027 | `v30.0` |
 
-*Legend: `✅` verified complete · `🟡` implemented/partially verified (minor follow-up noted) · `⬜` queued. Last updated: 2026-12-08.*
+*Legend: `✅` verified complete · `🟡` implemented/partially verified (minor follow-up noted) · `⬜` queued. Last updated: 2026-12-09.*
 
 ---
 
@@ -464,7 +464,7 @@ flowchart TD
 - **Depends on:** `WO-023`, `WO-024`
 - **Steps:**
   1. ✅ *(2026-12-06)* Refresh stale docs (`doc/quantum-signatures-sphincs-v1.md`, `doc/quantum-address-format-v1.md` retiring `1pq` for `mars1z`, `doc/randomx-consensus-profile-v1.md`, `doc/marsqnet-onboarding.md`, `doc/wiki-marsqnet-quickstart.md`) and publish Stage 1 review package (`doc/quantum-v29-audit-brief.md`).
-  2. Freeze audit RC tag and run **both**: (a) multi-model AI adversarial consensus audit, and (b) **time-boxed 1–2 week independent C++/Bitcoin Core security reviewer spot-audit** focused on `slhdsa-c`, `pq_sphincs*`, `pq_hd*`, `interpreter.cpp` (sighash + v2), `validation.cpp` (activation gating, BIP30/34), `policy.*`, `rescue.*` (`AID`/`SDP`/undo), and `cpqkey`/`wpq()`.
+  2. ✅ *(2026-12-09, internal)* Completed 4-tier parallel adversarial AI audit (P0 consensus/crypto, P1 rescue/persistence, P2 PoW/policy, P3 wallet/PSBT/Qt) and remediated all 32 findings (2 Critical, 9 High + 3 wallet/RPC High, 13 Medium, 8 Low) with unit & functional regression tests (`doc/quantum-v29-ai-audit-2026-12.md`). ⬜ External **time-boxed 1–2 week independent C++/Bitcoin Core security reviewer spot-audit** of PR `#109` remaining.
   3. Fix every Critical/High/Medium finding with regression tests; document any explicitly accepted Low/Info findings.
 - **Acceptance:** Written spot-audit report archived; all Critical/High issues closed.
 
