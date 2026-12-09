@@ -92,7 +92,11 @@ struct RescueAidState {
 };
 
 //! Undo record reverting all RescueDB mutations applied by a single block.
+//! Always persisted (even for blocks with no commitments/consumptions) so
+//! SyncRescueDB can unwind an unindexed tip after an unclean shutdown.
 struct RescueBlockUndo {
+    //! Logical previous rescue-DB best block hash (uint256{} at min_rescue_height).
+    uint256 prev_block_hash;
     //! AIDs that received a commitment append, in exact connect order.
     //! Disconnect pops the tail commitment in reverse order.
     std::vector<uint256> appended_aids;
@@ -101,7 +105,7 @@ struct RescueBlockUndo {
 
     SERIALIZE_METHODS(RescueBlockUndo, obj)
     {
-        READWRITE(obj.appended_aids, obj.newly_consumed_aids);
+        READWRITE(obj.prev_block_hash, obj.appended_aids, obj.newly_consumed_aids);
     }
 
     bool Empty() const { return appended_aids.empty() && newly_consumed_aids.empty(); }
@@ -219,13 +223,34 @@ bool VerifyDerivationSecretMatch(
     size_t& derivation_steps_used,
     size_t max_derivation_steps = MAX_BLOCK_RESCUE_DERIVATIONS);
 
+//! O(log N) lookup result for an AID's active commitment at a given spend height.
+struct AidActiveLookupResult {
+    bool found{false};
+    bool consumed_in_db{false};
+    std::optional<RescueCommitment> active;
+    uint32_t active_index{0};
+};
+
 using AidLookupFn = std::function<std::optional<RescueAidState>(const uint256& aid)>;
+using ActiveAidLookupFn = std::function<AidActiveLookupResult(
+    const uint256& aid,
+    std::optional<uint32_t> override_consumed_index)>;
 using PrevoutLookupFn = std::function<const CTxOut&(size_t input_index)>;
 
 //! Validate break-glass rules B1 and B2 (and any MRR v1 reveal claims) for a non-coinbase
-//! transaction at spend_height. If newly_consumed is non-null, consults and updates it
-//! with any first-time AID consumption (for in-block sequencing across multiple reveals).
-//! Normal input script verification still runs separately so break-glass remains a soft fork.
+//! transaction at spend_height using O(log N) active-commitment lookups.
+bool ValidateBreakGlassTx(
+    const CTransaction& tx,
+    const PrevoutLookupFn& get_prevout,
+    int spend_height,
+    const Consensus::Params& params,
+    const ActiveAidLookupFn& lookup_active,
+    std::map<uint256, uint32_t>* newly_consumed,
+    size_t& derivation_steps_used,
+    std::string& reject_reason,
+    std::string& debug_message);
+
+//! Convenience overload using full AidLookupFn (used by unit tests).
 bool ValidateBreakGlassTx(
     const CTransaction& tx,
     const PrevoutLookupFn& get_prevout,

@@ -82,7 +82,7 @@ HeadersSyncState::ProcessingResult HeadersSyncState::ProcessNextHeaders(const
         // During PRESYNC, we minimally validate block headers and
         // occasionally add commitments to them, until we reach our work
         // threshold (at which point m_download_state is updated to REDOWNLOAD).
-        ret.success = ValidateAndStoreHeadersCommitments(received_headers);
+        ret.success = ValidateAndStoreHeadersCommitments(received_headers, ret.invalid_pow);
         if (ret.success) {
             if (full_headers_message || m_download_state == State::REDOWNLOAD) {
                 // A full headers message means the peer may have more to give us;
@@ -138,7 +138,7 @@ HeadersSyncState::ProcessingResult HeadersSyncState::ProcessNextHeaders(const
     return ret;
 }
 
-bool HeadersSyncState::ValidateAndStoreHeadersCommitments(const std::vector<CBlockHeader>& headers)
+bool HeadersSyncState::ValidateAndStoreHeadersCommitments(const std::vector<CBlockHeader>& headers, bool& invalid_pow)
 {
     // The caller should not give us an empty set of headers.
     Assume(headers.size() > 0);
@@ -159,7 +159,7 @@ bool HeadersSyncState::ValidateAndStoreHeadersCommitments(const std::vector<CBlo
     // If it does connect, (minimally) validate and occasionally store
     // commitments.
     for (const auto& hdr : headers) {
-        if (!ValidateAndProcessSingleHeader(hdr)) {
+        if (!ValidateAndProcessSingleHeader(hdr, invalid_pow)) {
             return false;
         }
     }
@@ -176,7 +176,7 @@ bool HeadersSyncState::ValidateAndStoreHeadersCommitments(const std::vector<CBlo
     return true;
 }
 
-bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& current)
+bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& current, bool& invalid_pow)
 {
     Assume(m_download_state == State::PRESYNC);
     if (m_download_state != State::PRESYNC) return false;
@@ -203,6 +203,7 @@ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& curren
             pow_ok = CheckProofOfWork(current, m_consensus_params);
         }
         if (!pow_ok) {
+            invalid_pow = true;
             LogPrint(BCLog::NET, "Initial headers sync aborted with peer=%d: invalid proof of work at height=%i (presync phase)\n", m_id, next_height);
             return false;
         }

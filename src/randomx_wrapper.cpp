@@ -36,34 +36,37 @@ bool InitCache(CacheHandle& cache, Span<const unsigned char> key, std::string& e
         return false;
     }
     if (key.empty()) {
+        ReleaseCache(cache);
         error = "RandomX cache key cannot be empty";
         return false;
     }
 
+    // Copy key before releasing in case caller aliased cache.key.
+    std::vector<unsigned char> key_copy(key.begin(), key.end());
     ReleaseCache(cache);
 
-    cache.key.assign(key.begin(), key.end());
-
-    randomx_flags flags = BuildFlags(true);
-    randomx_cache* vm_cache = randomx_alloc_cache(flags);
-    if (vm_cache == nullptr) {
-        flags = BuildFlags(false);
+    randomx_cache* vm_cache = nullptr;
+    randomx_vm* vm = nullptr;
+    for (const bool allow_jit : {true, false}) {
+        const randomx_flags flags = BuildFlags(allow_jit);
         vm_cache = randomx_alloc_cache(flags);
-    }
-    if (vm_cache == nullptr) {
-        error = "Unable to allocate RandomX cache";
-        return false;
-    }
-
-    randomx_init_cache(vm_cache, cache.key.data(), cache.key.size());
-
-    randomx_vm* vm = randomx_create_vm(flags, vm_cache, nullptr);
-    if (vm == nullptr) {
+        if (vm_cache == nullptr) {
+            continue;
+        }
+        randomx_init_cache(vm_cache, key_copy.data(), key_copy.size());
+        vm = randomx_create_vm(flags, vm_cache, nullptr);
+        if (vm != nullptr) {
+            break;
+        }
         randomx_release_cache(vm_cache);
-        error = "Unable to create RandomX VM";
+        vm_cache = nullptr;
+    }
+    if (vm_cache == nullptr || vm == nullptr) {
+        error = "Unable to initialize RandomX cache and VM";
         return false;
     }
 
+    cache.key = std::move(key_copy);
     cache.cache = vm_cache;
     cache.vm = vm;
     cache.initialized = true;
@@ -71,7 +74,7 @@ bool InitCache(CacheHandle& cache, Span<const unsigned char> key, std::string& e
     return true;
 }
 
-bool HashOnce(const CacheHandle& cache, Span<const unsigned char> input, std::array<unsigned char, 32>& hash_out, std::string& error)
+bool HashOnce(CacheHandle& cache, Span<const unsigned char> input, std::array<unsigned char, 32>& hash_out, std::string& error)
 {
     if (g_fail_hash_for_test.load(std::memory_order_relaxed)) {
         error = "Injected RandomX HashOnce failure";

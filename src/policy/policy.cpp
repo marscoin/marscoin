@@ -92,7 +92,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool rescue_active, CAmount rescue_min_burn)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool rescue_active, CAmount rescue_min_burn, bool breakglass_active)
 {
     if (tx.version > TX_MAX_STANDARD_VERSION || tx.version < 1) {
         reason = "version";
@@ -139,10 +139,15 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
             if (rescue::ParseCommitmentOutput(txout, rescue_min_burn, aid_unused, sdp_unused)) {
                 continue;
             }
+        }
+        if (breakglass_active && txout.nValue == 0 && rescue::IsRevealScript(txout.scriptPubKey)) {
             // Canonical value-0 MRR v1 reveal outputs are exempt from MAX_OP_RETURN_RELAY
-            // because multi-claim reveals with depth-12 Merkle proofs routinely exceed 256B
-            // (still chunked in <=520-byte pushes and bounded by MAX_STANDARD_TX_WEIGHT).
-            if (txout.nValue == 0 && rescue::IsRevealScript(txout.scriptPubKey)) {
+            // ONLY once break-glass (H_bg) is active AND payload decodes cleanly (P2-4 / P1-M3).
+            std::vector<unsigned char> payload;
+            std::vector<rescue::RescueClaim> claims;
+            std::string decode_err;
+            if (rescue::ExtractRevealPayload(txout.scriptPubKey, payload) &&
+                rescue::DecodeRevealPayload(payload, claims, decode_err)) {
                 nDataOut++;
                 continue;
             }

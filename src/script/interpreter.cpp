@@ -1859,6 +1859,14 @@ bool GenericTransactionSignatureChecker<T>::CheckSequence(const CScriptNum& nSeq
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyPQSignature(const uint256& sighash, uint8_t param_set_id, Span<const unsigned char> pubkey, Span<const unsigned char> sig_payload) const
+{
+    const auto param_set = static_cast<pq::sphincs::ParameterSet>(param_set_id);
+    std::string verify_err;
+    return pq::sphincs::VerifyMessage(param_set, pubkey, Span<const unsigned char>(sighash.begin(), sighash.size()), sig_payload, verify_err);
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckPQSignature(Span<const unsigned char> sig_payload, uint8_t param_set_id, Span<const unsigned char> pubkey, ScriptError* serror) const
 {
     // Payload: [param id][signature] for SIGHASH_DEFAULT, or
@@ -1888,8 +1896,7 @@ bool GenericTransactionSignatureChecker<T>::CheckPQSignature(Span<const unsigned
         return set_error(serror, SCRIPT_ERR_PQ_SIG_HASHTYPE);
     }
 
-    std::string verify_err;
-    if (!pq::sphincs::VerifyMessage(param_set, pubkey, Span<const unsigned char>(sighash.begin(), sighash.size()), sig_payload, verify_err)) {
+    if (!VerifyPQSignature(sighash, param_set_id, pubkey, sig_payload)) {
         return set_error(serror, SCRIPT_ERR_PQ_SIG_VERIFY);
     }
     return true;
@@ -2062,7 +2069,12 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         // P2SH-wrapped v2 (is_p2sh == true) intentionally falls through to the
         // unknown-witness rule below (discouraged as non-standard in mempool;
         // wallets never emit it). See MQ-14 / doc/quantum-p2wpqh-sighash-v1.md.
-        if (!(flags & SCRIPT_VERIFY_WITNESS_V2)) return set_success(serror);
+        if (!(flags & SCRIPT_VERIFY_WITNESS_V2)) {
+            if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
+                return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
+            }
+            return set_success(serror);
+        }
 
         // Witness stack: <signature_payload> <parameter_set_id> <public_key>
         if (witness.stack.size() != 3) {

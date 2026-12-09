@@ -478,6 +478,41 @@ BOOST_AUTO_TEST_CASE(randomx_mining_cache_matches_validation)
     BOOST_CHECK(*GetProofOfWorkHash(a, consensus) != *GetProofOfWorkHash(b, consensus));
     BOOST_CHECK(CheckProofOfWork(a, a.nBits, consensus, PowHashCache::MINING));
 }
+
+BOOST_AUTO_TEST_CASE(randomx_cache_handle_safety_and_nbits_short_circuit)
+{
+    // P2-5: CacheHandle must be move-only RAII so raw RandomX pointers can never double-free or leak.
+    static_assert(!std::is_copy_constructible_v<randomx::CacheHandle>);
+    static_assert(!std::is_copy_assignable_v<randomx::CacheHandle>);
+    static_assert(std::is_move_constructible_v<randomx::CacheHandle>);
+    static_assert(std::is_move_assignable_v<randomx::CacheHandle>);
+
+    // P2-1: Invalid nBits (zero, negative, overflow, above powLimit) must short-circuit
+    // BEFORE touching RandomX (256 MiB cache thrashing DoS prevention).
+    const auto params = CreateChainParams(*m_node.args, ChainType::MARSQNET);
+    const auto& consensus = params->GetConsensus();
+    CBlockHeader header = params->GenesisBlock().GetBlockHeader();
+    header.hashPrevBlock = uint256::ONE; // uncached key
+
+    randomx::SetFailureInjectionForTesting(/*fail_init=*/true, /*fail_hash=*/true);
+    for (const uint32_t bad_bits : {0x00000000U, 0x1d800001U, 0x25000001U, 0x20800000U}) {
+        header.nBits = bad_bits;
+        BOOST_CHECK(!CheckProofOfWork(header, bad_bits, consensus));
+    }
+    randomx::SetFailureInjectionForTesting(/*fail_init=*/false, /*fail_hash=*/false);
+
+    // 2-slot LRU validation cache: alternating between two keys must remain consistent.
+    const uint256 key1 = params->GenesisBlock().GetHash();
+    const uint256 key2 = uint256::ONE;
+    const auto h1_a = GetRandomXHash(header, key1);
+    const auto h2_a = GetRandomXHash(header, key2);
+    const auto h1_b = GetRandomXHash(header, key1);
+    const auto h2_b = GetRandomXHash(header, key2);
+    BOOST_REQUIRE(h1_a && h2_a && h1_b && h2_b);
+    BOOST_CHECK_EQUAL(h1_a->GetHex(), h1_b->GetHex());
+    BOOST_CHECK_EQUAL(h2_a->GetHex(), h2_b->GetHex());
+    BOOST_CHECK(*h1_a != *h2_a);
+}
 #endif
 
 BOOST_AUTO_TEST_CASE(randomx_seed_height)

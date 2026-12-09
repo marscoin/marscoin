@@ -26,20 +26,82 @@
 namespace {
 
 #ifdef ENABLE_RANDOMX_VENDOR
-struct RandomXCacheState {
+struct RandomXCacheSlot {
     randomx::CacheHandle handle;
     uint256 key;
+    uint64_t last_used{0};
     bool has_cache{false};
+};
+
+template <size_t NSlots>
+struct RandomXCachePool {
+    std::array<RandomXCacheSlot, NSlots> slots;
+    uint64_t clock{0};
     std::mutex mutex;
 };
 
-// Validation (headers and blocks from peers, RPC checks) and local mining
-// keep separate caches. Mining takes its cache for every hash it tries; with
-// one shared mutex it starved validation, which waits while holding cs_main,
-// so a mining node stopped processing blocks and answering RPC for minutes.
-RandomXCacheState g_randomx_cache;
-RandomXCacheState g_randomx_mining_cache;
+// Validation keeps a 2-slot LRU cache (current + previous epoch per
+// doc/quantum-randomx-key-binding-v1.md) to prevent single-slot cache thrashing
+// across epoch transitions and historical header checks. Local mining keeps its
+// own separate cache and mutex so mining never starves validation.
+RandomXCachePool<2> g_randomx_cache;
+RandomXCachePool<1> g_randomx_mining_cache;
+
+template <size_t NSlots>
+std::optional<uint256> HashWithRandomXPool(RandomXCachePool<NSlots>& pool, const uint256& key, Span<const unsigned char> input)
+{
+    std::array<unsigned char, 32> hash_out{};
+    std::string error;
+    std::lock_guard<std::mutex> lock(pool.mutex);
+
+    size_t target = 0;
+    bool hit = false;
+    for (size_t i = 0; i < NSlots; ++i) {
+        if (pool.slots[i].has_cache && pool.slots[i].key == key) {
+            target = i;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        // Choose first empty slot, or least-recently-used slot.
+        for (size_t i = 0; i < NSlots; ++i) {
+            if (!pool.slots[i].has_cache) {
+                target = i;
+                break;
+            }
+            if (pool.slots[i].last_used < pool.slots[target].last_used) {
+                target = i;
+            }
+        }
+        auto& slot = pool.slots[target];
+        if (!randomx::InitCache(slot.handle, Span<const unsigned char>(key.begin(), key.size()), error)) {
+            LogError("%s: randomx cache init failed: %s\n", __func__, error);
+            slot.has_cache = false;
+            return std::nullopt;
+        }
+        slot.key = key;
+        slot.has_cache = true;
+    }
+
+    auto& slot = pool.slots[target];
+    slot.last_used = ++pool.clock;
+    if (!randomx::HashOnce(slot.handle, input, hash_out, error)) {
+        LogError("%s: randomx hash failed: %s\n", __func__, error);
+        return std::nullopt;
+    }
+    return uint256{Span<const unsigned char>(hash_out.data(), hash_out.size())};
+}
 #endif
+
+static bool IsValidCompactTarget(unsigned int nBits, const Consensus::Params& params)
+{
+    bool fNegative;
+    bool fOverflow;
+    arith_uint256 bnTarget;
+    bnTarget.SetCompact(nBits, &fNegative, &fOverflow);
+    return !(fNegative || bnTarget == 0 || fOverflow || bnTarget > UintToArith256(params.powLimit));
+}
 
 struct Binary53 {
     uint64_t mantissa{0}; // Normalized: 2^52 <= mantissa < 2^53
@@ -539,27 +601,10 @@ std::optional<uint256> GetRandomXHash(const CPureBlockHeader& header, const uint
     DataStream input_stream;
     input_stream << header;
 
-    std::array<unsigned char, 32> hash_out{};
-    std::string error;
-
-    RandomXCacheState& state{cache == PowHashCache::MINING ? g_randomx_mining_cache : g_randomx_cache};
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (!state.has_cache || state.key != key) {
-        if (!randomx::InitCache(state.handle, Span<const unsigned char>(key.begin(), key.size()), error)) {
-            LogError("%s: randomx cache init failed: %s\n", __func__, error);
-            state.has_cache = false;
-            return std::nullopt;
-        }
-        state.key = key;
-        state.has_cache = true;
+    if (cache == PowHashCache::MINING) {
+        return HashWithRandomXPool(g_randomx_mining_cache, key, MakeUCharSpan(input_stream));
     }
-
-    if (!randomx::HashOnce(state.handle, MakeUCharSpan(input_stream), hash_out, error)) {
-        LogError("%s: randomx hash failed: %s\n", __func__, error);
-        return std::nullopt;
-    }
-
-    return uint256{Span<const unsigned char>(hash_out.data(), hash_out.size())};
+    return HashWithRandomXPool(g_randomx_cache, key, MakeUCharSpan(input_stream));
 #endif
 }
 
@@ -590,6 +635,8 @@ uint256 GetRandomXSeedKey(const CBlockIndex& prev, const Consensus::Params& para
 
 bool CheckProofOfWorkWithKey(const CPureBlockHeader& header, unsigned int nBits, const uint256& key, const Consensus::Params& params, PowHashCache cache)
 {
+    // Validate nBits target range BEFORE invoking expensive RandomX cache init/hashing (P2-1).
+    if (!IsValidCompactTarget(nBits, params)) return false;
     // A header whose proof-of-work hash cannot be computed is invalid.
     const std::optional<uint256> pow_hash{GetRandomXHash(header, key, cache)};
     if (!pow_hash) return false;
@@ -598,6 +645,8 @@ bool CheckProofOfWorkWithKey(const CPureBlockHeader& header, unsigned int nBits,
 
 bool CheckProofOfWork(const CPureBlockHeader& header, unsigned int nBits, const Consensus::Params& params, PowHashCache cache)
 {
+    // Validate nBits target range BEFORE invoking expensive RandomX cache init/hashing (P2-1).
+    if (!IsValidCompactTarget(nBits, params)) return false;
     // A header whose proof-of-work hash cannot be computed is invalid.
     const std::optional<uint256> pow_hash{GetProofOfWorkHash(header, params, cache)};
     if (!pow_hash) return false;

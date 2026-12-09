@@ -2786,6 +2786,9 @@ bool PeerManagerImpl::IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfro
 {
     if (peer.m_headers_sync) {
         auto result = peer.m_headers_sync->ProcessNextHeaders(headers, headers.size() == MAX_HEADERS_RESULTS);
+        if (result.invalid_pow) {
+            Misbehaving(peer, "header with invalid proof of work during presync");
+        }
         // If it is a valid continuation, we should treat the existing getheaders request as responded to.
         if (result.success) peer.m_last_getheaders_timestamp = {};
         if (result.request_more) {
@@ -2970,6 +2973,9 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
         } else {
             std::vector<CInv> vGetData;
             const bool is_limited_peer{IsLimitedPeer(peer)};
+            const int peer_tip_height{nodestate->pindexBestKnownBlock
+                ? std::max(last_header.nHeight, nodestate->pindexBestKnownBlock->nHeight)
+                : last_header.nHeight};
             // Download as much as possible, from earliest to latest.
             for (const CBlockIndex* pindex : vToFetch | std::views::reverse) {
                 if (nodestate->vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
@@ -2979,7 +2985,7 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
                 // Marscoin lets a direct fetch reach back MAX_BLOCKS_IN_TRANSIT_PER_PEER
                 // (768) blocks, further than limited peers keep blocks. Leave the
                 // deeper blocks to the parallel download, which skips limited peers.
-                if (is_limited_peer && last_header.nHeight - pindex->nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2 /* two blocks buffer for possible races */) {
+                if (is_limited_peer && peer_tip_height - pindex->nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2 /* two blocks buffer for possible races */) {
                     continue;
                 }
                 uint32_t nFetchFlags = GetFetchFlags(peer);

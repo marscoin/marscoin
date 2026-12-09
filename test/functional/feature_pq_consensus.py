@@ -171,13 +171,17 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
         sig_p2p = w.signrawtransactionwithwallet(raw_p2p)
         assert sig_p2p["complete"]
 
-        # Flip 1 bit in signed P2WPQH witness -> rejected by BOTH mempool and consensus block!
+        # Flip 1 bit in signed P2WPQH witness -> rejected by BOTH mempool (as mandatory script
+        # failure post-H_PQ, closing P0-M2 policy-only DoS) and consensus block!
         bad_pq_tx = tx_from_hex(sig_p2p["hex"])
         corrupted = bytearray(bad_pq_tx.wit.vtxinwit[0].scriptWitness.stack[0])
         corrupted[len(corrupted) // 2] ^= 0x01
         bad_pq_tx.wit.vtxinwit[0].scriptWitness.stack[0] = bytes(corrupted)
         bad_pq_tx.rehash()
-        assert_raises_rpc_error(-26, "", n0.sendrawtransaction, bad_pq_tx.serialize().hex())
+        acc_bad_pq = n0.testmempoolaccept([bad_pq_tx.serialize().hex()])[0]
+        assert_equal(acc_bad_pq["allowed"], False)
+        assert "mandatory-script-verify-flag-failed" in acc_bad_pq["reject-reason"], acc_bad_pq
+        assert_raises_rpc_error(-26, "mandatory-script-verify-flag-failed", n0.sendrawtransaction, bad_pq_tx.serialize().hex())
         bad_pq_blk = mine_custom_block(n0, [bad_pq_tx])
         assert n0.submitblock(bad_pq_blk.serialize().hex()) is not None
 

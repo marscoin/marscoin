@@ -273,11 +273,14 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
         return hw.GetSHA256();
     };
 
-    // Pre-emptive commitment at height 100 while H_bg == 0.
+    // Pre-emptive commitment at height 100 while H_bg == 0 (first rescue block -> prev = uint256{}).
     {
         rescue::RescueBlockDelta d;
         d.appended.push_back({aid, rescue::RescueCommitment{100, 1, 0, sdp_owner}});
-        BOOST_REQUIRE(db.ApplyBlock(make_bhash(100), 100, d));
+        // Tip mismatch must fail closed without mutating DB (WO-026 P1-H3).
+        BOOST_CHECK(!db.ApplyBlock(make_bhash(100), make_bhash(99), 100, d));
+        BOOST_CHECK(!db.ReadAidState(aid).has_value());
+        BOOST_REQUIRE(db.ApplyBlock(make_bhash(100), uint256{}, 100, d));
     }
 
     // While H_bg == 0, pre-emptive commitment never expires even 500,000 blocks later.
@@ -291,7 +294,9 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     {
         rescue::RescueBlockDelta d;
         d.appended.push_back({aid, rescue::RescueCommitment{500, 0, 0, sdp_attacker}});
-        BOOST_REQUIRE(db.ApplyBlock(make_bhash(500), 500, d));
+        // Same-block duplicate commitment at height 500 is also deduplicated cleanly (WO-026 P1-H4).
+        d.appended.push_back({aid, rescue::RescueCommitment{500, 1, 0, sdp_attacker}});
+        BOOST_REQUIRE(db.ApplyBlock(make_bhash(500), make_bhash(100), 500, d));
     }
 
     // Break-glass activates at height 1000: pre-emptive commit at 100 stays alive until 1000 + 63000 = 64000.
@@ -299,43 +304,58 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     BOOST_CHECK_EQUAL(rescue::CommitmentExpiryHeight(100, p_bg).value(), 64000);
     st = db.ReadAidState(aid);
     BOOST_REQUIRE(st.has_value());
+    BOOST_CHECK_EQUAL(st->commitments.size(), 2U);
     size_t active_idx = 99;
     auto active = rescue::FindActiveCommitment(*st, 1000, p_bg, &active_idx);
     BOOST_REQUIRE(active.has_value());
     BOOST_CHECK_EQUAL(active_idx, 0U);
     BOOST_CHECK(active->sdp == sdp_owner);
+    // O(log N) DB lookup matches FindActiveCommitment identically.
+    const auto db_active = db.LookupActiveCommitment(aid, 1000, p_bg);
+    BOOST_REQUIRE(db_active.found && !db_active.consumed_in_db && db_active.active.has_value());
+    BOOST_CHECK_EQUAL(db_active.active_index, 0U);
+    BOOST_CHECK(db_active.active->sdp == sdp_owner);
 
     // Simulate consuming index 0 at height 1200, plus a post-consumption commitment at 1300.
     {
         rescue::RescueBlockDelta d;
         d.newly_consumed.emplace(aid, 0U);
-        BOOST_REQUIRE(db.ApplyBlock(make_bhash(1200), 1200, d));
+        BOOST_REQUIRE(db.ApplyBlock(make_bhash(1200), make_bhash(500), 1200, d));
     }
     {
         rescue::RescueBlockDelta d;
         d.appended.push_back({aid, rescue::RescueCommitment{1300, 2, 1, sdp_attacker}});
-        BOOST_REQUIRE(db.ApplyBlock(make_bhash(1300), 1300, d));
+        BOOST_REQUIRE(db.ApplyBlock(make_bhash(1300), make_bhash(1200), 1300, d));
     }
 
-    // Still active for the SAME consuming SDP at 63999 (other txs in the same Merkle root R).
+    // Post-consumption commitments do NOT grow DB state (WO-026 P1-H4).
     st = db.ReadAidState(aid);
     BOOST_REQUIRE(st.has_value());
     BOOST_CHECK(st->consumed);
+    BOOST_CHECK_EQUAL(st->commitments.size(), 2U);
     active = rescue::FindActiveCommitment(*st, 63999, p_bg);
     BOOST_REQUIRE(active.has_value());
     BOOST_CHECK(active->sdp == sdp_owner);
+    const auto db_consumed_active = db.LookupActiveCommitment(aid, 63999, p_bg);
+    BOOST_REQUIRE(db_consumed_active.found && db_consumed_active.consumed_in_db && db_consumed_active.active.has_value());
+    BOOST_CHECK(db_consumed_active.active->sdp == sdp_owner);
 
-    // At 64000 (expired), AID is permanently closed even though commit at 1300 expires at 64300!
+    // At 64000 (expired), AID is permanently closed even though commit at 1300 would expire at 64300!
     BOOST_CHECK(!rescue::FindActiveCommitment(*st, 64000, p_bg).has_value());
+    const auto db_closed = db.LookupActiveCommitment(aid, 64000, p_bg);
+    BOOST_CHECK(db_closed.found && db_closed.consumed_in_db && !db_closed.active.has_value());
 
-    // Deep reorg (> D = 720 blocks): connect empty/non-empty blocks 1301..2100 then revert back to 99.
+    // Deep reorg (> D = 720 blocks): connect empty/non-empty blocks 1301..2100 then revert back to null.
     for (int h = 1301; h <= 2100; ++h) {
         rescue::RescueBlockDelta d;
         if (h == 1800) {
             d.appended.push_back({aid, rescue::RescueCommitment{h, 0, 0, sdp_attacker}});
         }
-        BOOST_REQUIRE(db.ApplyBlock(make_bhash(h), h, d));
+        BOOST_REQUIRE(db.ApplyBlock(make_bhash(h), make_bhash(h - 1), h, d));
     }
+    // Out-of-order revert must fail closed without mutating DB (WO-026 P1-H3).
+    BOOST_CHECK(!db.RevertBlock(make_bhash(2099), make_bhash(2098)));
+    BOOST_CHECK(db.GetBestBlock() == make_bhash(2100));
     for (int h = 2100; h >= 1301; --h) {
         BOOST_REQUIRE(db.RevertBlock(make_bhash(h), make_bhash(h - 1)));
     }
@@ -352,9 +372,10 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     BOOST_CHECK_EQUAL(st->commitments.size(), 1U);
     BOOST_CHECK(st->commitments[0].sdp == sdp_owner);
 
-    BOOST_REQUIRE(db.RevertBlock(make_bhash(100), make_bhash(99)));
+    BOOST_REQUIRE(db.RevertBlock(make_bhash(100), uint256{}));
     BOOST_CHECK(!db.ReadAidState(aid).has_value());
-    BOOST_CHECK(db.GetBestBlock() == make_bhash(99));
+    BOOST_CHECK(db.GetBestBlock().IsNull());
+    BOOST_CHECK(db.Sync());
 }
 
 BOOST_AUTO_TEST_CASE(rescue_break_glass_validation_rules)
@@ -616,24 +637,53 @@ BOOST_AUTO_TEST_CASE(rescue_mrr_chunking_and_standardness_policy)
     BOOST_CHECK(!IsStandardTx(CTransaction{agg_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true));
     BOOST_CHECK_EQUAL(reason, "multi-op-return");
 
-    // Large MRR reveal (> 256B) is exempted when rescue_active=true and nValue == 0
+    // Large valid decodable MRR reveal (> 256B, e.g. depth-10 Merkle proof = ~360B) is rejected
+    // when breakglass_active=false (even if rescue_active=true — WO-026 P2-4 / P1-M3),
+    // and exempted ONLY when breakglass_active=true AND payload decodes cleanly.
+    rescue::RescueClaim valid_big_claim;
+    valid_big_claim.type = rescue::SECRET_KEY;
+    valid_big_claim.secret.assign(33, 0x02);
+    valid_big_claim.merkle_proof.assign(10, ParseRawHex256(std::string(64, 'a')));
+    valid_big_claim.input_indices = {0};
+    const auto valid_big_payload = rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&valid_big_claim, 1});
+    BOOST_REQUIRE_GT(valid_big_payload.size(), size_t{MAX_OP_RETURN_RELAY});
+    const CScript valid_big_mrr = rescue::BuildRevealScript(valid_big_payload);
+
     CMutableTransaction mrr_tx;
     mrr_tx.version = 2;
     mrr_tx.vin.emplace_back(COutPoint{Txid::FromUint256(ParseRawHex256(std::string(64, '5'))), 0});
     mrr_tx.vout.emplace_back(1 * COIN, MakeP2WPQHScript(0x33));
-    mrr_tx.vout.emplace_back(0, big_mrr);
+    mrr_tx.vout.emplace_back(0, valid_big_mrr);
     BOOST_CHECK(!IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason));
     BOOST_CHECK_EQUAL(reason, "scriptpubkey");
-    BOOST_CHECK_MESSAGE(IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true), reason);
+    BOOST_CHECK(!IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/false));
+    BOOST_CHECK_EQUAL(reason, "scriptpubkey");
+    BOOST_CHECK_MESSAGE(IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/true), reason);
 
-    // Non-rescue plain 300B OP_RETURN stays rejected even when rescue_active=true
+    // Unparseable "MRR\x01" + raw garbage (big_mrr) stays rejected even when breakglass_active=true.
+    CMutableTransaction bogus_mrr_tx;
+    bogus_mrr_tx.version = 2;
+    bogus_mrr_tx.vin.emplace_back(COutPoint{Txid::FromUint256(ParseRawHex256(std::string(64, '7'))), 0});
+    bogus_mrr_tx.vout.emplace_back(1 * COIN, MakeP2WPQHScript(0x55));
+    bogus_mrr_tx.vout.emplace_back(0, big_mrr);
+    BOOST_CHECK(!IsStandardTx(CTransaction{bogus_mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/true));
+    BOOST_CHECK_EQUAL(reason, "scriptpubkey");
+
+    // Non-rescue plain 300B OP_RETURN stays rejected even when rescue_active=true && breakglass_active=true
     CMutableTransaction plain_tx;
     plain_tx.version = 2;
     plain_tx.vin.emplace_back(COutPoint{Txid::FromUint256(ParseRawHex256(std::string(64, '6'))), 0});
     plain_tx.vout.emplace_back(1 * COIN, MakeP2WPQHScript(0x44));
     plain_tx.vout.emplace_back(0, CScript{} << OP_RETURN << std::vector<unsigned char>(300, 0x77));
-    BOOST_CHECK(!IsStandardTx(CTransaction{plain_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true));
+    BOOST_CHECK(!IsStandardTx(CTransaction{plain_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/true));
     BOOST_CHECK_EQUAL(reason, "scriptpubkey");
+
+    // DecodeRevealPayload rejects tiny over-reserving claim counts and clears output on partial error (P1-L2).
+    std::vector<rescue::RescueClaim> bad_claims(1);
+    std::string bad_err;
+    const std::vector<unsigned char> tiny_overreserve{'M', 'R', 'R', 0x01, 0xfd, 0x00, 0x10};
+    BOOST_CHECK(!rescue::DecodeRevealPayload(tiny_overreserve, bad_claims, bad_err));
+    BOOST_CHECK(bad_claims.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

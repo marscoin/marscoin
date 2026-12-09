@@ -245,13 +245,14 @@ bool CheckProofOfWork(const CBlockHeader& block, const Consensus::Params& params
         return false;
     }
 
-    if (!::CheckProofOfWork(block.auxpow->getParentBlock(), block.nBits, params)) {
-        LogError("%s : AUX proof of work failed\n", __func__);
+    // Verify cheap auxpow Merkle/chain proofs BEFORE expensive parent PoW hashing (P2-1).
+    if (!block.auxpow->check(block.GetHash(), block.GetChainId(), params)) {
+        LogError("%s : AUX POW is not valid\n", __func__);
         return false;
     }
 
-    if (!block.auxpow->check(block.GetHash(), block.GetChainId(), params)) {
-        LogError("%s : AUX POW is not valid\n", __func__);
+    if (!::CheckProofOfWork(block.auxpow->getParentBlock(), block.nBits, params)) {
+        LogError("%s : AUX proof of work failed\n", __func__);
         return false;
     }
 

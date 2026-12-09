@@ -14,6 +14,7 @@
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <script/script_error.h>
+#include <script/sigcache.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
 #include <test/data/p2wpqh_sighash_vectors.json.h>
@@ -498,12 +499,93 @@ BOOST_AUTO_TEST_CASE(p2wpqh_verify_witness_program_exhaustive)
         BOOST_CHECK_EQUAL(err, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
     }
 
-    // Pre-activation (SCRIPT_VERIFY_WITNESS_V2 inactive): witness v2 passes as anyone-can-spend.
+    // Pre-activation (SCRIPT_VERIFY_WITNESS_V2 inactive): witness v2 passes consensus as
+    // anyone-can-spend, but MUST be rejected under DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM
+    // even when carrying a valid SLH-DSA signature (P0-M1).
     {
         Spend s{base};
         s.tx.vin[0].scriptWitness.stack = {{0xde, 0xad}};
         ScriptError err;
         BOOST_CHECK(run_flags(s.tx, s.spent, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, err));
+        BOOST_CHECK(!run_flags(s.tx, s.spent, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
+    }
+    {
+        Spend s{base};
+        SetWitness(s.tx, valid_payload, pubkey);
+        ScriptError err;
+        BOOST_CHECK(!run_flags(s.tx, s.spent, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(p2wpqh_signature_cache)
+{
+    // Verify SignatureCache PQ entry population, hit, consume-on-block-connect,
+    // and domain separation (P0-M2).
+    std::string error;
+    std::vector<unsigned char> pubkey, privkey;
+    BOOST_REQUIRE(pq::sphincs::GenerateKeypair(ParameterSet::SLH_DSA_SHA2_128S, pubkey, privkey, error));
+
+    Spend s{MakeSpend(pubkey)};
+    const auto valid_payload = SignInput0(s.tx, s.spent, SIGHASH_DEFAULT, pubkey, privkey);
+    SetWitness(s.tx, valid_payload, pubkey);
+
+    const CTransaction tx{s.tx};
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::vector<CTxOut>{s.spent}, /*force=*/true);
+
+    uint256 sighash;
+    BOOST_REQUIRE(SignatureHashPQ(sighash, tx, 0, SIGHASH_DEFAULT, PARAM_SET_ID, pubkey, txdata, MissingDataBehavior::FAIL));
+
+    SignatureCache sigcache{1 << 20};
+    uint256 entry;
+    sigcache.ComputeEntryPQ(entry, sighash, PARAM_SET_ID, pubkey, valid_payload);
+    BOOST_CHECK(!sigcache.Get(entry, /*erase=*/false));
+
+    // Mempool path (store=true) verifies via slh_verify and inserts into SignatureCache.
+    {
+        CachingTransactionSignatureChecker checker{&tx, 0, s.spent[0].nValue, /*storeIn=*/true, sigcache, txdata};
+        ScriptError err;
+        BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, s.spent[0].scriptPubKey, &tx.vin[0].scriptWitness, PQ_FLAGS, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+    }
+    BOOST_CHECK(sigcache.Get(entry, /*erase=*/false));
+
+    // Block-connect path (store=false) succeeds via cached entry.
+    {
+        CachingTransactionSignatureChecker checker{&tx, 0, s.spent[0].nValue, /*storeIn=*/false, sigcache, txdata};
+        ScriptError err;
+        BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, s.spent[0].scriptPubKey, &tx.vin[0].scriptWitness, PQ_FLAGS, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+    }
+
+    // Invalid signature must NEVER be inserted into SignatureCache.
+    auto bad_payload = valid_payload;
+    bad_payload[1] ^= 0x01;
+    Spend s_bad{MakeSpend(pubkey)};
+    SetWitness(s_bad.tx, bad_payload, pubkey);
+    const CTransaction tx_bad{s_bad.tx};
+    PrecomputedTransactionData txdata_bad;
+    txdata_bad.Init(tx_bad, std::vector<CTxOut>{s_bad.spent}, /*force=*/true);
+    {
+        CachingTransactionSignatureChecker checker{&tx_bad, 0, s_bad.spent[0].nValue, /*storeIn=*/true, sigcache, txdata_bad};
+        ScriptError err;
+        BOOST_CHECK(!VerifyScript(tx_bad.vin[0].scriptSig, s_bad.spent[0].scriptPubKey, &tx_bad.vin[0].scriptWitness, PQ_FLAGS, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_PQ_SIG_VERIFY);
+    }
+    uint256 bad_entry;
+    sigcache.ComputeEntryPQ(bad_entry, sighash, PARAM_SET_ID, pubkey, bad_payload);
+    BOOST_CHECK(!sigcache.Get(bad_entry, /*erase=*/false));
+    BOOST_CHECK(bad_entry != entry);
+
+    // Pre-populating bad_entry proves VerifyPQSignature short-circuits slh_verify on cache hit.
+    sigcache.Set(bad_entry);
+    {
+        CachingTransactionSignatureChecker checker{&tx_bad, 0, s_bad.spent[0].nValue, /*storeIn=*/false, sigcache, txdata_bad};
+        ScriptError err;
+        BOOST_CHECK(VerifyScript(tx_bad.vin[0].scriptSig, s_bad.spent[0].scriptPubKey, &tx_bad.vin[0].scriptWitness, PQ_FLAGS, checker, &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
     }
 }
 

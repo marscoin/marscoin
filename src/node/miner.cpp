@@ -18,6 +18,7 @@
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <logging.h>
+#include <node/rescue_db.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <pow.h>
@@ -27,6 +28,8 @@
 #include <validation.h>
 
 #include <algorithm>
+#include <map>
+#include <optional>
 #include <utility>
 
 namespace node {
@@ -316,6 +319,29 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, std::ve
 void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSelected, int& nDescendantsUpdated)
 {
     AssertLockHeld(mempool.cs);
+    AssertLockHeld(::cs_main);
+
+    const Consensus::Params& bg_cp = chainparams.GetConsensus();
+    const bool bg_active = bg_cp.IsBreakGlassActive(nHeight);
+    size_t block_rescue_derivations{0};
+    std::map<uint256, uint32_t> block_newly_consumed;
+    std::map<std::pair<uint256, std::optional<uint32_t>>, rescue::AidActiveLookupResult> block_aid_cache;
+    std::optional<CCoinsViewMemPool> bg_view_mempool;
+    if (bg_active) {
+        bg_view_mempool.emplace(&m_chainstate.CoinsTip(), mempool);
+    }
+    auto bg_lookup = [this, &bg_cp, &block_aid_cache](
+                         const uint256& aid, std::optional<uint32_t> override_idx) -> rescue::AidActiveLookupResult {
+        auto key = std::make_pair(aid, override_idx);
+        if (auto it = block_aid_cache.find(key); it != block_aid_cache.end()) {
+            return it->second;
+        }
+        node::RescueDB* rdb = m_chainstate.GetRescueDB();
+        rescue::AidActiveLookupResult res = rdb
+            ? rdb->LookupActiveCommitment(aid, nHeight, bg_cp, override_idx)
+            : rescue::AidActiveLookupResult{};
+        return block_aid_cache.emplace(std::move(key), std::move(res)).first->second;
+    };
 
     // mapModifiedTx will store sorted packages after they are modified
     // because some of their txs are already in the block
@@ -438,6 +464,46 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
         // Package can be added. Sort the entries in a valid order.
         std::vector<CTxMemPool::txiter> sortedEntries;
         SortForBlock(ancestors, sortedEntries);
+
+        // Under active break-glass, enforce per-block MAX_BLOCK_RESCUE_DERIVATIONS,
+        // expiry, and in-block AID consumption consistency before adding to the
+        // template so TestBlockValidity never halts mining (WO-026 P1-H5).
+        if (bg_active) {
+            size_t tmp_derivs = block_rescue_derivations;
+            auto tmp_consumed = block_newly_consumed;
+            bool bg_ok = true;
+            for (const CTxMemPool::txiter& sit : sortedEntries) {
+                const CTransaction& stx = sit->GetTx();
+                std::vector<CTxOut> prevs;
+                prevs.reserve(stx.vin.size());
+                for (const CTxIn& in : stx.vin) {
+                    Coin coin;
+                    if (!bg_view_mempool->GetCoin(in.prevout, coin)) {
+                        bg_ok = false;
+                        break;
+                    }
+                    prevs.push_back(std::move(coin.out));
+                }
+                if (!bg_ok) break;
+                std::string rsn, dbg;
+                if (!rescue::ValidateBreakGlassTx(
+                        stx,
+                        [&](size_t idx) -> const CTxOut& { return prevs[idx]; },
+                        nHeight, bg_cp, bg_lookup, &tmp_consumed, tmp_derivs, rsn, dbg)) {
+                    bg_ok = false;
+                    break;
+                }
+            }
+            if (!bg_ok) {
+                if (fUsingModified) {
+                    mapModifiedTx.get<ancestor_score>().erase(modit);
+                }
+                failedTx.insert(iter->GetSharedTx()->GetHash());
+                continue;
+            }
+            block_rescue_derivations = tmp_derivs;
+            block_newly_consumed = std::move(tmp_consumed);
+        }
 
         for (size_t i = 0; i < sortedEntries.size(); ++i) {
             AddToBlock(sortedEntries[i]);

@@ -32,6 +32,7 @@
 #include <rpc/server_util.h>
 #include <rpc/util.h>
 #include <script/descriptor.h>
+#include <script/interpreter.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <txmempool.h>
@@ -839,8 +840,13 @@ static RPCHelpMan getblocktemplate()
         CBlockIndex* pindexPrevNew = chainman.m_blockman.LookupBlockIndex(tip);
         time_start = GetTime();
 
-        // Create new block
-        block_template = miner.createNewBlock();
+        // Create new block (under active break-glass, pass a valid P2WPQH dummy script
+        // because external BIP22 miners build their own coinbase output — P2-2).
+        node::BlockCreateOptions gbt_opts;
+        if (pindexPrevNew && consensusParams.IsBreakGlassActive(pindexPrevNew->nHeight + 1)) {
+            gbt_opts.coinbase_output_script = CScript{} << OP_2 << std::vector<unsigned char>(WITNESS_V2_PQ_PROGRAM_SIZE, 0);
+        }
+        block_template = miner.createNewBlock(gbt_opts);
         CHECK_NONFATAL(block_template);
 
         // Need to update only after we know createNewBlock succeeded

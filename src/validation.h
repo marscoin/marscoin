@@ -529,6 +529,8 @@ protected:
 
     //! Manages the Emergency Rescue commitment index and undo records (WO-013 / MQ-36).
     std::unique_ptr<node::RescueDB> m_rescue_db;
+    size_t m_rescue_db_cache_bytes{0};
+    bool m_rescue_db_in_memory{false};
 
     //! This toggle exists for use when doing background validation for UTXO
     //! snapshots.
@@ -667,6 +669,12 @@ public:
 
     //! Reconcile m_rescue_db with m_chain.Tip() after startup/crash recovery.
     bool SyncRescueDB() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    //! Wipe and recreate m_rescue_db cleanly (used when CoinsDB is empty after a pre-flush crash).
+    void WipeRescueDB() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    //! Minimum block height indexed in this chainstate's m_rescue_db (accounts for AssumeUTXO base).
+    int GetRescueIndexMinHeight() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     //! The cache size of the on-disk coins view.
     size_t m_coinsdb_cache_size_bytes{0};

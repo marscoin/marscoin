@@ -198,11 +198,21 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         txid1, vout1 = fund_addr(addr1)
         txid_s, vout_s = fund_addr(addr_solo)
         txid_c, vout_c = fund_addr(addr_cut)
-        # Also fund a wallet-owned P2PKH UTXO in a separate holder wallet for WO-015 RPC round-trip
+        # Also fund a wallet-owned P2PKH AND a P2WSH UTXO in a separate holder wallet
+        # for WO-015 RPC round-trip (verifies P1-M1 RIPEMD160 witnessScript lookup too).
         node.createwallet(wallet_name="rescue_holder", descriptors=True)
         w_holder = node.get_wallet_rpc("rescue_holder")
         holder_legacy_addr = w_holder.getnewaddress("legacy_coin", "legacy")
         w.sendtoaddress(holder_legacy_addr, 3.0)
+        wsh_k = bytes.fromhex("64" * 32)
+        wsh_wif = privkey_to_wif(wsh_k)
+        wsh_raw = f"wsh(pk({wsh_wif}))"
+        wsh_info = node.getdescriptorinfo(wsh_raw)
+        wsh_priv_desc = f"{wsh_raw}#{wsh_info['checksum']}"
+        imp_wsh = w_holder.importdescriptors([{"desc": wsh_priv_desc, "timestamp": "now"}])
+        assert imp_wsh[0]["success"], imp_wsh
+        holder_p2wsh_addr = node.deriveaddresses(wsh_info["descriptor"])[0]
+        w.sendtoaddress(holder_p2wsh_addr, 1.5)
         # Also fund a pure PQ UTXO for cutoff test
         pq_dest_addr = w.getnewpqaddress()["address"]
         pq_dest_spk = bytes.fromhex(w.getaddressinfo(pq_dest_addr)["scriptPubKey"])
@@ -214,11 +224,20 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         dest_pq2 = w_dest.getnewpqaddress()["address"]
         holder_plan = w_holder.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3, 5]})
         assert_equal(holder_plan["version"], 1)
-        assert_equal(len(holder_plan["plans"]), 1)
-        assert_equal(len(holder_plan["plans"][0]["variants"]), 3)
-        assert_equal(holder_plan["plans"][0]["variants"][1]["complete"], True)
+        assert_equal(len(holder_plan["plans"]), 2)
+        for hp_entry in holder_plan["plans"]:
+            assert_equal(len(hp_entry["variants"]), 3)
+            assert_equal(hp_entry["variants"][1]["complete"], True)
         # Must REFUSE broadcastrescuereveal before H_BG (protects secret X from early leak!)
         assert_raises_rpc_error(-4, "before break-glass", w_holder.broadcastrescuereveal, holder_plan, 1)
+
+        # P2-4: Before H_BG is active, a >256B OP_RETURN starting with "MRR\x01" must NOT bypass datacarrier limits!
+        fake_mrr_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
+        fake_mrr_tx.vout.append(CTxOut(0, ref.build_mrr_script(b"MRR\x01" + b"\x33" * 300)))
+        fake_mrr_hex = sign_with_wif(node, fake_mrr_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
+        acc_fake_mrr = node.testmempoolaccept([fake_mrr_hex])[0]
+        assert_equal(acc_fake_mrr["allowed"], False)
+        assert_equal(acc_fake_mrr["reject-reason"], "scriptpubkey")
 
         # Build 2-tx batch reveal set for type 0x02 + a 3rd dummy leaf for depth-2 proof
         rev_tx0 = make_p2pkh_spend(txid0, vout0, fund_val - 20_000, pq_dest_spk)
@@ -291,15 +310,26 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         assert_equal(node.getrescuecommitment(aid_02.hex())["found"], True)
         assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
 
-        # Test persistence across node restart
+        # Test persistence across graceful restart (flushes CoinsDB + BlockIndexDB at height 108)
         self.restart_node(0, self.extra_args[0])
+        assert_equal(node.getblockcount(), 108)
+        assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
+
+        # Test crash recovery (SIGKILL after an unflushed block so RescueDB tip 109 is ahead of
+        # on-disk BlockIndexDB/CoinsDB at 108; SyncRescueDB must unwind via prev_block_hash, P0-H2/P1-H1).
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 109 in RAM + RescueDB only
+        node.process.kill()
+        node.wait_until_stopped(expected_ret_code=-9)
+        self.start_node(0, self.extra_args[0])
+        assert_equal(node.getblockcount(), 108)
+        assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
+
         node.loadwallet("rescue_w")
         node.loadwallet("rescue_holder")
         node.loadwallet("rescue_rpc_dest")
         w = node.get_wallet_rpc("rescue_w")
         w_holder = node.get_wallet_rpc("rescue_holder")
         w_dest = node.get_wallet_rpc("rescue_rpc_dest")
-        assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
 
         # Attacker posts a LATER front-run commitment for aid_02 at height 109
         utxo3 = next(u for u in w.listunspent() if u["amount"] >= 5)
@@ -322,6 +352,11 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         cut_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
         cut_hex = sign_with_wif(node, cut_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
         assert_raises_rpc_error(-26, "breakglass-mempool-cutoff", node.sendrawtransaction, cut_hex)
+        # P1-M3 / P2-4: Adding a stub MRR OP_RETURN during cutoff must NOT bypass cutoff!
+        cut_mrr_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
+        cut_mrr_tx.vout.append(CTxOut(0, ref.build_mrr_script(b"MRR\x01\x00")))
+        cut_mrr_hex = sign_with_wif(node, cut_mrr_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
+        assert_raises_rpc_error(-26, "breakglass-mempool-cutoff", node.sendrawtransaction, cut_mrr_hex)
 
         # Pure PQ spends remain unaffected during cutoff
         w.sendtoaddress(pq_dest_addr, 0.5)
@@ -330,11 +365,18 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         self.generatetoaddress(node, 119 - node.getblockcount(), pq_miner_addr)
         assert_equal(node.getblockcount(), 119)
         assert_equal(node.getdeploymentinfo()["deployments"]["breakglass"]["active"], True)
+        # P2-7: getrescuecommitment must agree with getdeploymentinfo at H_BG - 1 (next_height == H_BG)
+        assert_equal(node.getrescuecommitment(aid_02.hex())["breakglass_active"], True)
+        # P2-2: getblocktemplate must succeed at H_BG - 1 and post-H_BG (using valid P2WPQH dummy coinbase)
+        gbt_at_hbg = node.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(gbt_at_hbg["height"], H_BG)
 
         # Rule B2: mining to a legacy coinbase address at H_BG must fail
         assert_raises_rpc_error(-1, "Break-glass active", self.generatetoaddress, node, 1, legacy_miner_addr)
         # Mining to P2WPQH succeeds!
         self.generatetoaddress(node, 1, pq_miner_addr)  # height 120 (H_BG active)
+        gbt_post_hbg = node.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(gbt_post_hbg["height"], H_BG + 1)
 
         # Rule B1: non-rescue legacy spend rejected
         assert_raises_rpc_error(-26, "bad-txns-breakglass-rescue-required", node.sendrawtransaction, cut_hex)
@@ -405,24 +447,38 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         assert_equal(info_exp["permanently_closed"], True)
         assert "active" not in info_exp
 
-        # --- WO-015 wallet RPCs: postrescuecommitment, broadcastrescuereveal, same-seed 0x03 refusal ---
-        hp = holder_plan["plans"][0]
-        pc = w.postrescuecommitment(hp["aid"], hp["sdp"])
-        assert_equal(pc["aid"], hp["aid"])
-        assert_equal(pc["sdp"], hp["sdp"])
+        # --- WO-015 wallet RPCs: postrescuecommitment, broadcastrescuereveal (P2PKH + P2WSH), same-seed 0x03 refusal ---
+        for hp in holder_plan["plans"]:
+            pc = w.postrescuecommitment(hp["aid"], hp["sdp"])
+            assert_equal(pc["aid"], hp["aid"])
+            assert_equal(pc["sdp"], hp["sdp"])
         self.generatetoaddress(node, 1, pq_miner_addr)
-        assert_equal(node.getrescuecommitment(hp["aid"])["found"], True)
+        for hp in holder_plan["plans"]:
+            assert_equal(node.getrescuecommitment(hp["aid"])["found"], True)
 
         # Immature reveal rejected by broadcastrescuereveal (via MemPoolAccept)
         assert_raises_rpc_error(-26, "bad-txns-rescue-commitment-immature", w_holder.broadcastrescuereveal, holder_plan, 1)
 
-        # Wait D_DELAY blocks for maturity, then broadcast tier 1 (3 sat/vB) cleanly!
+        # Wait D_DELAY blocks for maturity
         self.generatetoaddress(node, D_DELAY - 1, pq_miner_addr)
+
+        # P1-L1: malformed second plan must abort BEFORE broadcasting the first plan
+        bad_multi_plan = {
+            "plans": [
+                holder_plan["plans"][0],
+                {"variants": [{"tier": 1, "hex": "deadbeef"}]},
+            ]
+        }
+        assert_raises_rpc_error(-22, "Failed to decode", w_holder.broadcastrescuereveal, bad_multi_plan, 1)
+        assert_equal(len(node.getrawmempool()), 0)
+
+        # Broadcast tier 1 (3 sat/vB) for BOTH P2PKH and P2WSH plans cleanly!
         br = w_holder.broadcastrescuereveal(holder_plan, 1)
-        assert_equal(len(br["txids"]), 1)
+        assert_equal(len(br["txids"]), 2)
         self.generatetoaddress(node, 1, pq_miner_addr)
-        assert_equal(node.getrescuecommitment(hp["aid"])["consumed"], True)
-        assert w_dest.getbalance() > 2.99
+        for hp in holder_plan["plans"]:
+            assert_equal(node.getrescuecommitment(hp["aid"])["consumed"], True)
+        assert w_dest.getbalance() > 4.49
 
         # Verify buildrescueplan strictly refuses type 0x03 paying to an address derived from the SAME seed!
         # Vector from src/test/data/pq_hd_vectors.json: seed 0001..0f -> m/107h/0h/0h/0h program

@@ -5,10 +5,12 @@
 #ifndef BITCOIN_NODE_RESCUE_DB_H
 #define BITCOIN_NODE_RESCUE_DB_H
 
+#include <consensus/params.h>
 #include <consensus/rescue.h>
 #include <dbwrapper.h>
 #include <uint256.h>
 
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -17,7 +19,14 @@ namespace node {
 /** Dedicated LevelDB consensus index for Emergency Rescue (MRC/MRR) commitments
  *  and per-block undo records (WO-013 / MQ-36). Stored under <datadir>/rescue/
  *  so CDiskBlockIndex and chainstate/ remain 100% compatible with unmodified
- *  pre-v29 datadirs. */
+ *  pre-v29 datadirs.
+ *
+ *  Storage layout (O(1) append/revert, O(log N) active lookup):
+ *  - ('M', aid)        -> RescueAidMeta (count, consumed, consumed_height, consumed_index, last_height)
+ *  - ('C', aid, idx)   -> RescueCommitment (strictly increasing height per AID)
+ *  - ('U', block_hash) -> RescueBlockUndo (always written with prev_block_hash for crash rewind)
+ *  - 'B'               -> uint256 best_block_hash
+ */
 class RescueDB
 {
 private:
@@ -26,23 +35,41 @@ private:
 public:
     explicit RescueDB(const DBParams& db_params);
 
-    //! Read persistent commitment/consumption state for an AID.
-    std::optional<rescue::RescueAidState> ReadAidState(const uint256& aid) const;
+    //! Read persistent commitment/consumption state for an AID (capped to max_commitments for RPC safety).
+    std::optional<rescue::RescueAidState> ReadAidState(
+        const uint256& aid,
+        size_t max_commitments = std::numeric_limits<size_t>::max(),
+        uint32_t* total_commitments_out = nullptr) const;
 
-    //! Read per-block undo record (absent if the block had no rescue mutations).
+    //! O(log N) lookup of the active commitment for an AID at at_height (O(1) if consumed).
+    rescue::AidActiveLookupResult LookupActiveCommitment(
+        const uint256& aid,
+        int at_height,
+        const Consensus::Params& params,
+        std::optional<uint32_t> override_consumed_index = std::nullopt) const;
+
+    //! Read per-block undo record (present for every applied rescue block).
     std::optional<rescue::RescueBlockUndo> ReadBlockUndo(const uint256& block_hash) const;
 
-    //! Return the last block hash recorded by WriteBlockDelta/DisconnectBlock/SetBestBlock.
+    //! Return the last block hash recorded by ApplyBlock/RevertBlock/SetBestBlock.
     uint256 GetBestBlock() const;
 
     //! Update the persisted best block pointer atomically.
     bool SetBestBlock(const uint256& block_hash);
 
+    //! Flush LevelDB WAL to stable storage (called before unlinking pruned block files).
+    bool Sync();
+
     //! Atomically apply a validated block's commitments, first-time AID consumptions,
-    //! and undo record.
-    bool ApplyBlock(const uint256& block_hash, int block_height, const rescue::RescueBlockDelta& delta);
+    //! and undo record. Enforces GetBestBlock() == prev_block_hash continuity.
+    bool ApplyBlock(
+        const uint256& block_hash,
+        const uint256& prev_block_hash,
+        int block_height,
+        const rescue::RescueBlockDelta& delta);
 
     //! Atomically revert a disconnected block using its stored RescueBlockUndo record.
+    //! Enforces GetBestBlock() == block_hash and never writes partial state on error.
     bool RevertBlock(const uint256& block_hash, const uint256& prev_block_hash);
 };
 

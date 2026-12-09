@@ -10,6 +10,7 @@
 #include <pubkey.h>
 #include <script/solver.h>
 #include <streams.h>
+#include <support/cleanse.h>
 #include <util/strencodings.h>
 
 #include <algorithm>
@@ -321,49 +322,49 @@ bool DecodeRevealPayload(Span<const unsigned char> payload, std::vector<RescueCl
         return false;
     }
 
+    auto fail = [&](const char* msg) {
+        error = msg;
+        claims_out.clear();
+        return false;
+    };
+
     try {
         SpanReader sr{payload.subspan(REVEAL_MAGIC.size())};
         const uint64_t num_claims = ReadCompactSize(sr);
-        if (num_claims == 0 || num_claims > MAX_CLAIMS_PER_TX) {
-            error = "invalid MRR claim count";
-            return false;
+        // Minimum possible claim encoding is 9 bytes (1B type + 1B len + 1B secret + 1B depth + 1B n_in + 4B idx).
+        if (num_claims == 0 || num_claims > MAX_CLAIMS_PER_TX || num_claims * 9 > sr.size()) {
+            return fail("invalid MRR claim count");
         }
         claims_out.reserve(num_claims);
         for (uint64_t ci = 0; ci < num_claims; ++ci) {
             RescueClaim claim;
             sr >> claim.type;
             if (claim.type != SECRET_KEY && claim.type != SECRET_BIP32_NODE && claim.type != SECRET_BIP32_SEED) {
-                error = "unsupported MRR secret type";
-                return false;
+                return fail("unsupported MRR secret type");
             }
             const uint64_t secret_len = ReadCompactSize(sr);
             if (claim.type == SECRET_KEY) {
                 if (secret_len == 0 || secret_len > MAX_SCRIPT_SIZE) {
-                    error = "invalid type 0x01 key/script secret length";
-                    return false;
+                    return fail("invalid type 0x01 key/script secret length");
                 }
             } else if (claim.type == SECRET_BIP32_NODE) {
                 if (secret_len != BIP32_NODE_SECRET_SIZE) {
-                    error = "type 0x02 secret must be 64 bytes";
-                    return false;
+                    return fail("type 0x02 secret must be 64 bytes");
                 }
             } else {
                 if (secret_len < MIN_SEED_SIZE || secret_len > MAX_SEED_SIZE) {
-                    error = "type 0x03 seed secret must be 16..64 bytes";
-                    return false;
+                    return fail("type 0x03 seed secret must be 16..64 bytes");
                 }
             }
             if (secret_len > sr.size()) {
-                error = "truncated MRR secret";
-                return false;
+                return fail("truncated MRR secret");
             }
             claim.secret.resize(secret_len);
             sr.read(MakeWritableByteSpan(claim.secret));
 
             const uint64_t depth = ReadCompactSize(sr);
             if (depth > MAX_MERKLE_DEPTH || depth * 32 > sr.size()) {
-                error = "invalid MRR merkle proof depth";
-                return false;
+                return fail("invalid MRR merkle proof depth");
             }
             claim.merkle_proof.resize(depth);
             for (uint64_t d = 0; d < depth; ++d) {
@@ -372,8 +373,7 @@ bool DecodeRevealPayload(Span<const unsigned char> payload, std::vector<RescueCl
 
             const uint64_t n_in = ReadCompactSize(sr);
             if (n_in == 0 || n_in > MAX_CLAIMS_PER_TX || n_in * 4 > sr.size()) {
-                error = "invalid MRR input index count";
-                return false;
+                return fail("invalid MRR input index count");
             }
             claim.input_indices.resize(n_in);
             for (uint64_t k = 0; k < n_in; ++k) {
@@ -385,8 +385,7 @@ bool DecodeRevealPayload(Span<const unsigned char> payload, std::vector<RescueCl
                 for (uint64_t k = 0; k < n_in; ++k) {
                     const uint64_t path_len = ReadCompactSize(sr);
                     if (path_len == 0 || path_len > MAX_BIP32_PATH_DEPTH || path_len * 4 > sr.size()) {
-                        error = "invalid MRR BIP32 path length";
-                        return false;
+                        return fail("invalid MRR BIP32 path length");
                     }
                     claim.paths[k].resize(path_len);
                     bool has_hardened = false;
@@ -399,22 +398,17 @@ bool DecodeRevealPayload(Span<const unsigned char> payload, std::vector<RescueCl
                         }
                     }
                     if (claim.type == SECRET_BIP32_NODE && !has_hardened) {
-                        error = "type 0x02 path requires at least one hardened step";
-                        return false;
+                        return fail("type 0x02 path requires at least one hardened step");
                     }
                 }
             }
             claims_out.push_back(std::move(claim));
         }
         if (!sr.empty()) {
-            error = "trailing bytes in MRR payload";
-            claims_out.clear();
-            return false;
+            return fail("trailing bytes in MRR payload");
         }
     } catch (const std::ios_base::failure&) {
-        error = "malformed MRR payload encoding";
-        claims_out.clear();
-        return false;
+        return fail("malformed MRR payload encoding");
     }
     return true;
 }
@@ -504,38 +498,76 @@ bool IsOutputAllowedUnderBreakGlass(const CTxOut& txout)
     return kind == TxoutType::WITNESS_V2_PQ || kind == TxoutType::NULL_DATA;
 }
 
+namespace {
+struct ChainCodeCleaner {
+    ChainCode& cc;
+    ~ChainCodeCleaner() { memory_cleanse(cc.data(), cc.size()); }
+};
+
+struct KeySecretHashCache {
+    Span<const unsigned char> secret;
+    bool computed_hash160{false};
+    bool computed_sha256{false};
+    uint160 hash160;
+    uint256 sha256;
+
+    const uint160& GetHash160()
+    {
+        if (!computed_hash160) {
+            hash160 = Hash160(secret);
+            computed_hash160 = true;
+        }
+        return hash160;
+    }
+
+    const uint256& GetSha256()
+    {
+        if (!computed_sha256) {
+            CSHA256().Write(secret.data(), secret.size()).Finalize(sha256.data());
+            computed_sha256 = true;
+        }
+        return sha256;
+    }
+
+    bool Match(const CScript& prev_spk)
+    {
+        std::vector<std::vector<unsigned char>> solutions;
+        const TxoutType kind = Solver(prev_spk, solutions);
+        if (kind == TxoutType::PUBKEYHASH) {
+            const CPubKey pk{secret.begin(), secret.end()};
+            if (!pk.IsValid()) return false;
+            const uint160& h = GetHash160();
+            return solutions.size() == 1 && solutions[0].size() == 20 &&
+                   std::memcmp(h.data(), solutions[0].data(), 20) == 0;
+        }
+        if (kind == TxoutType::WITNESS_V0_KEYHASH) {
+            const CPubKey pk{secret.begin(), secret.end()};
+            if (!pk.IsCompressed()) return false;
+            const uint160& h = GetHash160();
+            return solutions.size() == 1 && solutions[0].size() == 20 &&
+                   std::memcmp(h.data(), solutions[0].data(), 20) == 0;
+        }
+        if (kind == TxoutType::SCRIPTHASH) {
+            if (secret.empty() || secret.size() > MAX_SCRIPT_ELEMENT_SIZE) return false;
+            const uint160& h = GetHash160();
+            return solutions.size() == 1 && solutions[0].size() == 20 &&
+                   std::memcmp(h.data(), solutions[0].data(), 20) == 0;
+        }
+        if (kind == TxoutType::WITNESS_V0_SCRIPTHASH) {
+            if (secret.empty() || secret.size() > MAX_SCRIPT_SIZE) return false;
+            const uint256& h = GetSha256();
+            return solutions.size() == 1 && solutions[0].size() == 32 &&
+                   std::memcmp(h.data(), solutions[0].data(), 32) == 0;
+        }
+        return false;
+    }
+};
+} // namespace
+
 bool VerifyKeySecretMatch(Span<const unsigned char> secret, const CScript& prev_spk)
 {
-    std::vector<std::vector<unsigned char>> solutions;
-    const TxoutType kind = Solver(prev_spk, solutions);
-    if (kind == TxoutType::PUBKEYHASH) {
-        const CPubKey pk{secret.begin(), secret.end()};
-        if (!pk.IsValid()) return false;
-        const uint160 h = Hash160(secret);
-        return solutions.size() == 1 && solutions[0].size() == 20 &&
-               std::memcmp(h.data(), solutions[0].data(), 20) == 0;
-    }
-    if (kind == TxoutType::WITNESS_V0_KEYHASH) {
-        const CPubKey pk{secret.begin(), secret.end()};
-        if (!pk.IsCompressed()) return false;
-        const uint160 h = Hash160(secret);
-        return solutions.size() == 1 && solutions[0].size() == 20 &&
-               std::memcmp(h.data(), solutions[0].data(), 20) == 0;
-    }
-    if (kind == TxoutType::SCRIPTHASH) {
-        if (secret.empty() || secret.size() > MAX_SCRIPT_ELEMENT_SIZE) return false;
-        const uint160 h = Hash160(secret);
-        return solutions.size() == 1 && solutions[0].size() == 20 &&
-               std::memcmp(h.data(), solutions[0].data(), 20) == 0;
-    }
-    if (kind == TxoutType::WITNESS_V0_SCRIPTHASH) {
-        if (secret.empty() || secret.size() > MAX_SCRIPT_SIZE) return false;
-        uint256 h;
-        CSHA256().Write(secret.data(), secret.size()).Finalize(h.data());
-        return solutions.size() == 1 && solutions[0].size() == 32 &&
-               std::memcmp(h.data(), solutions[0].data(), 32) == 0;
-    }
-    return false;
+    KeySecretHashCache cache{secret};
+    return cache.Match(prev_spk);
 }
 
 bool VerifyDerivationSecretMatch(
@@ -550,6 +582,7 @@ bool VerifyDerivationSecretMatch(
 
     CKey cur_key;
     ChainCode cur_cc;
+    ChainCodeCleaner cur_cc_guard{cur_cc};
     if (secret_type == SECRET_BIP32_NODE) {
         if (secret.size() != BIP32_NODE_SECRET_SIZE) return false;
         bool has_hardened = false;
@@ -568,6 +601,7 @@ bool VerifyDerivationSecretMatch(
         if (derivation_steps_used + 1 > max_derivation_steps) return false;
         ++derivation_steps_used;
         CExtKey master;
+        ChainCodeCleaner master_cc_guard{master.chaincode};
         master.SetSeed(MakeByteSpan(secret));
         if (!master.key.IsValid()) return false;
         cur_key = master.key;
@@ -582,6 +616,7 @@ bool VerifyDerivationSecretMatch(
     for (uint32_t step : path) {
         CKey next_key;
         ChainCode next_cc;
+        ChainCodeCleaner next_cc_guard{next_cc};
         if (!cur_key.Derive(next_key, next_cc, step, cur_cc) || !next_key.IsValid()) {
             return false;
         }
@@ -621,7 +656,7 @@ bool ValidateBreakGlassTx(
     const PrevoutLookupFn& get_prevout,
     int spend_height,
     const Consensus::Params& params,
-    const AidLookupFn& lookup_aid,
+    const ActiveAidLookupFn& lookup_active,
     std::map<uint256, uint32_t>* newly_consumed,
     size_t& derivation_steps_used,
     std::string& reject_reason,
@@ -706,6 +741,8 @@ bool ValidateBreakGlassTx(
     const uint256 leaf = ComputeRevealDigest(tx, mrr_index);
     std::vector<bool> covered(tx.vin.size(), false);
     std::map<uint256, uint32_t> tx_consumed;
+    // Per-tx memoization: each distinct AID is looked up at most once (P1-H4).
+    std::map<uint256, AidActiveLookupResult> aid_cache;
 
     for (const RescueClaim& claim : claims) {
         if (claim.type == SECRET_KEY) {
@@ -718,42 +755,37 @@ bool ValidateBreakGlassTx(
         }
 
         const uint256 aid = ComputeAid(claim.type, claim.secret);
-        auto state_opt = lookup_aid(aid);
-        if (!state_opt) {
+        std::optional<uint32_t> override_consumed;
+        bool already_consumed_in_block = false;
+        if (newly_consumed) {
+            if (auto it = newly_consumed->find(aid); it != newly_consumed->end()) {
+                override_consumed = it->second;
+                already_consumed_in_block = true;
+            }
+        }
+        if (!override_consumed) {
+            if (auto it = tx_consumed.find(aid); it != tx_consumed.end()) {
+                override_consumed = it->second;
+            }
+        }
+
+        auto cache_it = aid_cache.find(aid);
+        if (cache_it == aid_cache.end()) {
+            cache_it = aid_cache.emplace(aid, lookup_active(aid, override_consumed)).first;
+        }
+        const AidActiveLookupResult& res = cache_it->second;
+        if (!res.found) {
             reject_reason = "bad-txns-rescue-no-commitment";
             debug_message = "no active rescue commitment found for AID";
             return false;
         }
-        RescueAidState effective_state = std::move(*state_opt);
-        const bool already_consumed_in_db = effective_state.consumed;
-        bool already_consumed_in_block = false;
-        if (!effective_state.consumed && newly_consumed) {
-            auto it = newly_consumed->find(aid);
-            if (it != newly_consumed->end()) {
-                effective_state.consumed = true;
-                effective_state.consumed_index = it->second;
-                effective_state.consumed_height = spend_height;
-                already_consumed_in_block = true;
-            }
-        }
-        if (!effective_state.consumed) {
-            auto it = tx_consumed.find(aid);
-            if (it != tx_consumed.end()) {
-                effective_state.consumed = true;
-                effective_state.consumed_index = it->second;
-                effective_state.consumed_height = spend_height;
-            }
-        }
-
-        size_t active_idx = 0;
-        const auto active = FindActiveCommitment(effective_state, spend_height, params, &active_idx);
-        if (!active) {
+        if (!res.active) {
             reject_reason = "bad-txns-rescue-commitment-expired";
             debug_message = "rescue commitment expired or AID permanently closed";
             return false;
         }
 
-        if (int64_t{active->height} > int64_t{spend_height} - params.nRescueRevealDelay) {
+        if (int64_t{res.active->height} > int64_t{spend_height} - params.nRescueRevealDelay) {
             reject_reason = "bad-txns-rescue-commitment-immature";
             debug_message = "rescue commitment has not reached reveal delay D";
             return false;
@@ -761,12 +793,13 @@ bool ValidateBreakGlassTx(
 
         const uint256 root = ComputeMerkleRootFromProof(leaf, claim.merkle_proof);
         const uint256 expected_sdp = ComputeSdp(claim.type, claim.secret, root);
-        if (expected_sdp != active->sdp) {
+        if (expected_sdp != res.active->sdp) {
             reject_reason = "bad-txns-rescue-sdp-mismatch";
             debug_message = "reveal digest/Merkle proof does not match active commitment SDP";
             return false;
         }
 
+        KeySecretHashCache key_hash_cache{claim.secret};
         for (size_t k = 0; k < claim.input_indices.size(); ++k) {
             const uint32_t in_idx = claim.input_indices[k];
             if (in_idx >= tx.vin.size()) {
@@ -787,7 +820,7 @@ bool ValidateBreakGlassTx(
             const CScript& prev_spk = get_prevout(in_idx).scriptPubKey;
             bool matched = false;
             if (claim.type == SECRET_KEY) {
-                matched = VerifyKeySecretMatch(claim.secret, prev_spk);
+                matched = key_hash_cache.Match(prev_spk);
             } else {
                 matched = VerifyDerivationSecretMatch(
                     claim.type, claim.secret, claim.paths[k], prev_spk, derivation_steps_used);
@@ -800,8 +833,8 @@ bool ValidateBreakGlassTx(
             covered[in_idx] = true;
         }
 
-        if (!already_consumed_in_db && !already_consumed_in_block) {
-            tx_consumed.emplace(aid, static_cast<uint32_t>(active_idx));
+        if (!res.consumed_in_db && !already_consumed_in_block) {
+            tx_consumed.emplace(aid, res.active_index);
         }
     }
 
@@ -819,6 +852,37 @@ bool ValidateBreakGlassTx(
         }
     }
     return true;
+}
+
+bool ValidateBreakGlassTx(
+    const CTransaction& tx,
+    const PrevoutLookupFn& get_prevout,
+    int spend_height,
+    const Consensus::Params& params,
+    const AidLookupFn& lookup_aid,
+    std::map<uint256, uint32_t>* newly_consumed,
+    size_t& derivation_steps_used,
+    std::string& reject_reason,
+    std::string& debug_message)
+{
+    auto adapter = [&](const uint256& aid, std::optional<uint32_t> override_consumed) -> AidActiveLookupResult {
+        AidActiveLookupResult out;
+        auto st_opt = lookup_aid(aid);
+        if (!st_opt) return out;
+        out.found = true;
+        out.consumed_in_db = st_opt->consumed;
+        if (!st_opt->consumed && override_consumed) {
+            st_opt->consumed = true;
+            st_opt->consumed_index = *override_consumed;
+            st_opt->consumed_height = spend_height;
+        }
+        size_t idx = 0;
+        out.active = FindActiveCommitment(*st_opt, spend_height, params, &idx);
+        out.active_index = static_cast<uint32_t>(idx);
+        return out;
+    };
+    return ValidateBreakGlassTx(tx, get_prevout, spend_height, params, adapter,
+                                newly_consumed, derivation_steps_used, reject_reason, debug_message);
 }
 
 void CollectBlockCommitments(

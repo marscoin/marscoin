@@ -1510,9 +1510,10 @@ static RPCHelpMan getrescuecommitment()
             RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR_HEX, "aid", "queried AID in wire-order hex"},
                 {RPCResult::Type::BOOL, "found", "whether any commitment for this AID is indexed"},
-                {RPCResult::Type::BOOL, "rescue_active", "whether H_r commitment indexing is active at tip"},
-                {RPCResult::Type::BOOL, "breakglass_active", "whether H_bg break-glass enforcement is active at tip"},
+                {RPCResult::Type::BOOL, "rescue_active", "whether H_r commitment indexing is active for the next block"},
+                {RPCResult::Type::BOOL, "breakglass_active", "whether H_bg break-glass enforcement is active for the next block"},
                 {RPCResult::Type::NUM, "tip_height", "active chain tip height"},
+                {RPCResult::Type::NUM, "commitment_count", "total number of indexed commitments for this AID"},
                 {RPCResult::Type::BOOL, "consumed", "whether this AID has been revealed in a confirmed block"},
                 {RPCResult::Type::NUM, "consumed_height", /*optional=*/true, "height at which the AID was first revealed"},
                 {RPCResult::Type::BOOL, "permanently_closed", "true once consumed and its consuming commitment has expired"},
@@ -1553,21 +1554,28 @@ static RPCHelpMan getrescuecommitment()
             std::memcpy(aid.data(), aid_bytes.data(), 32);
 
             const ChainstateManager& chainman = EnsureAnyChainman(request.context);
-            LOCK(cs_main);
-            const Chainstate& active_chainstate = chainman.ActiveChainstate();
             const Consensus::Params& cp = chainman.GetConsensus();
-            const int tip_height = active_chainstate.m_chain.Height();
-            const int next_height = tip_height + 1;
-
-            node::RescueDB* rdb = active_chainstate.GetRescueDB();
-            const auto state_opt = rdb ? rdb->ReadAidState(aid) : std::nullopt;
+            int tip_height = 0;
+            int next_height = 0;
+            std::optional<rescue::RescueAidState> state_opt;
+            uint32_t total_commitments = 0;
+            constexpr size_t MAX_RPC_COMMITMENTS = 1000;
+            {
+                LOCK(cs_main);
+                const Chainstate& active_chainstate = chainman.ActiveChainstate();
+                tip_height = active_chainstate.m_chain.Height();
+                next_height = tip_height + 1;
+                node::RescueDB* rdb = active_chainstate.GetRescueDB();
+                state_opt = rdb ? rdb->ReadAidState(aid, MAX_RPC_COMMITMENTS, &total_commitments) : std::nullopt;
+            }
 
             UniValue res(UniValue::VOBJ);
             res.pushKV("aid", HexStr(aid));
             res.pushKV("found", state_opt.has_value());
-            res.pushKV("rescue_active", cp.IsRescueActive(tip_height));
-            res.pushKV("breakglass_active", cp.IsBreakGlassActive(tip_height));
+            res.pushKV("rescue_active", cp.IsRescueActive(next_height));
+            res.pushKV("breakglass_active", cp.IsBreakGlassActive(next_height));
             res.pushKV("tip_height", tip_height);
+            res.pushKV("commitment_count", static_cast<int64_t>(total_commitments));
 
             UniValue list(UniValue::VARR);
             if (!state_opt) {
