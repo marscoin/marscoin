@@ -519,6 +519,7 @@ RPCHelpMan buildrescueplan()
                 {"lock_inputs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Persistently lock all inputs included in the plan so normal spends and postrescuecommitment cannot invalidate the reveal set"},
                 {"acknowledge_seed_reveal", RPCArg::Type::BOOL, RPCArg::Default{false}, "Required (true) for secret_type=\"seed\" to acknowledge on-chain master seed disclosure and confirm dest_pq_address uses a completely independent seed"},
                 {"allow_duplicate_aid", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow creating a plan for an AID that already has locked plan inputs or an unexpired/pending commitment (still refuses consumed AIDs)"},
+                {"salt_hex", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Optional 32-byte (64-hex-char) plan salt returned by a prior buildrescueplan call to deterministically reproduce the exact same reveal_set_root (R) and SDP (omit to generate a fresh random salt)"},
             }},
         },
         RPCResult{
@@ -526,6 +527,7 @@ RPCHelpMan buildrescueplan()
                 {RPCResult::Type::NUM, "version", "plan format version (1)"},
                 {RPCResult::Type::STR, "destination", "destination P2WPQH address"},
                 {RPCResult::Type::STR, "secret_type", "effective secret mode (key, node, or seed)"},
+                {RPCResult::Type::STR_HEX, "salt_hex", "32-byte plan salt (wire-order hex); save securely offline to reproduce this exact reveal_set_root (R) if the plan JSON is lost"},
                 {RPCResult::Type::STR, "warning", "secrecy and operational guidance"},
                 {RPCResult::Type::NUM, "locked_inputs", "number of plan inputs persistently locked in the wallet"},
                 {RPCResult::Type::NUM, "exposed_input_count", "number of key-mode inputs whose pubkey/script was already seen spent by this wallet"},
@@ -586,6 +588,12 @@ RPCHelpMan buildrescueplan()
             const bool lock_inputs = options.exists("lock_inputs") ? options["lock_inputs"].get_bool() : true;
             const bool ack_seed_reveal = options.exists("acknowledge_seed_reveal") ? options["acknowledge_seed_reveal"].get_bool() : false;
             const bool allow_duplicate_aid = options.exists("allow_duplicate_aid") ? options["allow_duplicate_aid"].get_bool() : false;
+            uint256 plan_salt;
+            if (options.exists("salt_hex")) {
+                plan_salt = ParseWireHex256(options["salt_hex"].get_str(), "salt_hex");
+            } else {
+                GetStrongRandBytes(Span<unsigned char>{plan_salt.data(), 32});
+            }
 
             // Fail closed before doing any key derivation or signing if PQ or rescue is inactive (H2).
             const Consensus::Params& cp = Params().GetConsensus();
@@ -966,13 +974,21 @@ RPCHelpMan buildrescueplan()
                     continue;
                 }
 
-                // Add one random 32-byte salt leaf so rebuilding a plan after expiry (even with
-                // identical UTXOs, destination, fee rates, and block height) always produces a
-                // fresh reveal_set_root R and SDP that never collides with the single-use triple index.
-                uint256 salt_leaf;
-                do {
-                    GetStrongRandBytes(Span<unsigned char>{salt_leaf.data(), 32});
-                } while (std::find(leaves.begin(), leaves.end(), salt_leaf) != leaves.end());
+                // Derive one per-AID salted dummy leaf from (plan_salt, aid) so rebuilding a
+                // plan after expiry without salt_hex always produces a fresh (SDP, R) triple,
+                // passing salt_hex deterministically reproduces the exact same R across all
+                // AIDs, and separate AIDs remain unlinkable on-chain.
+                auto derive_salt_leaf = [&](uint32_t ctr) {
+                    HashWriter hw{TaggedHash("Marscoin/Rescue/salt")};
+                    hw << plan_salt << aid;
+                    if (ctr > 0) hw << ctr;
+                    return hw.GetSHA256();
+                };
+                uint32_t salt_ctr = 0;
+                uint256 salt_leaf = derive_salt_leaf(salt_ctr);
+                while (std::find(leaves.begin(), leaves.end(), salt_leaf) != leaves.end()) {
+                    salt_leaf = derive_salt_leaf(++salt_ctr);
+                }
                 leaves.push_back(salt_leaf);
 
                 const auto tree = rescue::BuildSortedMerkleTree(leaves);
@@ -1071,7 +1087,8 @@ RPCHelpMan buildrescueplan()
             }
 
             std::string warning_msg =
-                "KEEP THIS PLAN SECRET until commitment reaches maturity (commit_height + D); signed reveal hex embeds secret X.";
+                "KEEP THIS PLAN SECRET until commitment reaches maturity (commit_height + D); signed reveal hex embeds secret X. "
+                "SAVE THIS PLAN JSON (AND salt_hex) SECURELY OFFLINE; the random salt is not stored in the wallet and is required to reproduce the exact same reveal_set_root (R).";
             if (exposed_input_count > 0) {
                 warning_msg += strprintf(" WARNING: %lld key-mode input(s) appear already exposed on-chain (reused address) and are vulnerable after H_bg + W; prefer migratetopq before H_bg or secret_type=\"node\" if HD-derived.", exposed_input_count);
             }
@@ -1091,6 +1108,7 @@ RPCHelpMan buildrescueplan()
             res.pushKV("version", 1);
             res.pushKV("destination", dest_str);
             res.pushKV("secret_type", stype_str);
+            res.pushKV("salt_hex", HexStr(plan_salt));
             res.pushKV("warning", warning_msg);
             res.pushKV("locked_inputs", locked_count);
             res.pushKV("exposed_input_count", exposed_input_count);

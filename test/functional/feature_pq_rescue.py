@@ -645,10 +645,22 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         )
         exp_plan2 = w_exp.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3], "lock_inputs": False})
         assert_equal(len(exp_plan2["plans"]), 1)
+        assert_equal(len(exp_plan2["salt_hex"]), 64)
+        assert "SAVE THIS PLAN JSON" in exp_plan2["warning"]
         ep2 = exp_plan2["plans"][0]
         assert_equal(ep2["aid"], ep1["aid"])
         assert ep2["reveal_set_root"] != ep1["reveal_set_root"], "rebuilt plan must salt R to avoid single-use triple collision"
         assert ep2["sdp"] != ep1["sdp"]
+        # Passing the saved salt_hex deterministically reproduces the exact same R and SDP
+        # (protects against lost plan JSON without linking separate AIDs on-chain).
+        exp_plan2_repro = w_exp.buildrescueplan(
+            dest_pq2,
+            {"secret_type": "key", "fee_rates": [1, 3], "lock_inputs": False, "salt_hex": exp_plan2["salt_hex"]},
+        )
+        assert_equal(exp_plan2_repro["salt_hex"], exp_plan2["salt_hex"])
+        assert_equal(exp_plan2_repro["plans"][0]["reveal_set_root"], ep2["reveal_set_root"])
+        assert_equal(exp_plan2_repro["plans"][0]["sdp"], ep2["sdp"])
+        assert_equal(exp_plan2_repro["plans"][0]["mrc_script_hex"], ep2["mrc_script_hex"])
         w.postrescuecommitment(ep2["aid"], ep2["sdp"], ep2["reveal_set_root"])
         self.generatetoaddress(node, 1, pq_miner_addr)
         ep2_status = node.getrescuecommitment(ep2["aid"])
