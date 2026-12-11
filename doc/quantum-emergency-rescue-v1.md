@@ -261,10 +261,12 @@ to a set of transactions, and derivation secrets are added.
 
 ### 3.4 Commitment index (consensus state)
 
-Nodes keep an index from `AID` to the list of commitments `(height, tx_pos, vout_pos, SDP, R)`
-carrying it, ordered by `(height, tx_pos, vout_pos)` (all commitments in a block are
+Nodes keep an index from `AID` to the list of distinct commitments `(height, tx_pos, vout_pos, SDP, R)`
+carrying it, ordered by `(height, tx_pos, vout_pos)` (all distinct `(AID, SDP, R)` triples in a block are
 retained so a lower-`tx_pos` blind squatter in the same block cannot shadow the owner's
-authentic commitment). It is updated in block connect and disconnect with undo data, like
+authentic commitment, while exact replays of a previously indexed `(AID, SDP, R)` triple are
+ignored so an adversary cannot re-submit an expired/dead commitment ahead of an owner's
+replacement). It is updated in block connect and disconnect with undo data, like
 the UTXO set.
 
 - **Expiry.** A commitment at height `c` expires at height `max(c, H_bg) + E`,
@@ -367,7 +369,8 @@ that commitment expires. Nothing else can ever use that `AID` again.
 | Attempt | Result |
 |---|---|
 | Junk commitments | Cost `COMMIT_BURN` plus fees each; bounded by block weight; expire after `E` |
-| Blind `AID` squatting (copying an `AID` from mempool with a random `SDP` to land earlier in a block) | Defeated: `MRC v1` commits `(AID, SDP, R)` and only authentic commitments satisfying `SDP == H(type ‖ X ‖ R)` can become active; earlier junk entries are skipped automatically |
+| Blind `AID` squatting (copying an `AID` from mempool with a random `SDP` to land earlier in a block) | Defeated: `MRC v1` commits `(AID, SDP, R)` and only authentic commitments satisfying `SDP == H(type ‖ X ‖ R)` can become active; earlier junk entries are skipped automatically (and cached per `AID` in `RescueDB`) |
+| Replaying an owner's expired/dead `(AID, SDP, R)` ahead of a replacement commitment | Defeated: `RescueDB` deduplicates `(AID, SDP, R)` triples permanently across blocks (with exact rollback on reorg), ignoring byte-identical replays |
 | Front-running a hashed output's commitment with a valid `SDP` | Impossible: computing a valid `(AID, SDP)` pair requires `X` |
 | Front-running an exposed output with a key secret | Possible, which is why exposed outputs need derivation secrets and why the grace period exists |
 | Owner commits to the wrong `R` | The owner waits until `E` (`63,000` blocks, ~90 days on mainnet) for that commitment to expire, then commits again. `X` stays secret meanwhile |

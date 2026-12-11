@@ -8,7 +8,9 @@
 #include <serialize.h>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -18,8 +20,10 @@ namespace node {
 namespace {
 constexpr uint8_t DB_RESCUE_META{'M'};
 constexpr uint8_t DB_RESCUE_COMMIT{'C'};
+constexpr uint8_t DB_RESCUE_TRIPLE{'T'};
 constexpr uint8_t DB_RESCUE_UNDO{'U'};
 constexpr uint8_t DB_RESCUE_BEST{'B'};
+constexpr uint8_t DB_RESCUE_VERSION{'V'};
 
 struct RescueAidMeta {
     uint32_t count{0};
@@ -36,15 +40,48 @@ struct RescueAidMeta {
     bool Empty() const { return count == 0 && !consumed; }
 };
 
+struct RescueTripleKey {
+    uint256 aid;
+    uint256 sdp;
+    uint256 root;
+
+    SERIALIZE_METHODS(RescueTripleKey, obj)
+    {
+        READWRITE(obj.aid, obj.sdp, obj.root);
+    }
+
+    friend bool operator<(const RescueTripleKey& a, const RescueTripleKey& b)
+    {
+        return std::tie(a.aid, a.sdp, a.root) < std::tie(b.aid, b.sdp, b.root);
+    }
+};
+
 auto MakeCommitKey(const uint256& aid, uint32_t idx)
 {
     return std::make_pair(DB_RESCUE_COMMIT, std::make_pair(aid, idx));
+}
+
+auto MakeTripleKey(const uint256& aid, const uint256& sdp, const uint256& root)
+{
+    return std::make_pair(DB_RESCUE_TRIPLE, RescueTripleKey{aid, sdp, root});
 }
 } // namespace
 
 RescueDB::RescueDB(const DBParams& db_params)
     : m_db{std::make_unique<CDBWrapper>(db_params)}
 {
+    if (GetBestBlock().IsNull() && !m_db->Exists(DB_RESCUE_VERSION)) {
+        m_db->Write(DB_RESCUE_VERSION, SCHEMA_VERSION);
+    }
+}
+
+uint32_t RescueDB::GetSchemaVersion() const
+{
+    uint32_t version{0};
+    if (!m_db->Read(DB_RESCUE_VERSION, version)) {
+        return 0;
+    }
+    return version;
 }
 
 std::optional<rescue::RescueAidState> RescueDB::ReadAidState(
@@ -115,8 +152,7 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
 
     // Commitments for an AID are ordered by non-decreasing (height, tx_pos, vout_pos),
     // so !IsCommitmentExpired(c.height, at_height, params) is monotone (false..true).
-    // Binary search finds the earliest unexpired commitment in O(log count) reads;
-    // when is_authentic is provided (H1), scan forward to skip unauthentic junk commitments.
+    // Binary search finds the earliest unexpired commitment in O(log count) reads.
     uint32_t lo = 0;
     uint32_t hi = meta.count;
     while (lo < hi) {
@@ -131,19 +167,103 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
             hi = mid;
         }
     }
-    for (uint32_t i = lo; i < meta.count; ++i) {
+    if (lo >= meta.count) {
+        return res;
+    }
+
+    if (!is_authentic) {
+        rescue::RescueCommitment c;
+        if (!m_db->Read(MakeCommitKey(aid, lo), c)) {
+            return res;
+        }
+        if (!rescue::IsCommitmentExpired(c.height, at_height, params)) {
+            res.has_unexpired = true;
+            res.active = std::move(c);
+            res.active_index = lo;
+        }
+        return res;
+    }
+
+    // With is_authentic (H1), consult the per-AID authentic-index cache so stacked
+    // junk commitments are scanned at most once per AID (amortized O(log N) lookup).
+    res.has_unexpired = true;
+    std::optional<uint32_t> cached_auth_idx;
+    uint32_t scan_start = lo;
+    {
+        LOCK(m_auth_cache_mutex);
+        auto it = m_auth_cache.find(aid);
+        if (it != m_auth_cache.end()) {
+            const AuthScanCache& entry = it->second;
+            if (lo >= entry.scanned_start && lo <= entry.scanned_end) {
+                auto auth_it = std::lower_bound(entry.authentic_indices.begin(), entry.authentic_indices.end(), lo);
+                if (auth_it != entry.authentic_indices.end() && *auth_it < meta.count) {
+                    cached_auth_idx = *auth_it;
+                } else {
+                    scan_start = std::min(entry.scanned_end, meta.count);
+                }
+            }
+        }
+    }
+
+    if (cached_auth_idx.has_value()) {
+        rescue::RescueCommitment c;
+        if (!m_db->Read(MakeCommitKey(aid, *cached_auth_idx), c)) {
+            return res;
+        }
+        if (!rescue::IsCommitmentExpired(c.height, at_height, params)) {
+            res.active = std::move(c);
+            res.active_index = *cached_auth_idx;
+            return res;
+        }
+        // Defensive fallback if heights were non-monotonic.
+        scan_start = lo;
+    }
+
+    std::optional<uint32_t> found_auth_idx;
+    uint32_t scanned_end = scan_start;
+    for (uint32_t i = scan_start; i < meta.count; ++i) {
         rescue::RescueCommitment c;
         if (!m_db->Read(MakeCommitKey(aid, i), c)) {
             return res;
         }
-        if (rescue::IsCommitmentExpired(c.height, at_height, params)) {
-            continue;
-        }
-        res.has_unexpired = true;
-        if (!is_authentic || is_authentic(c)) {
-            res.active = std::move(c);
-            res.active_index = i;
+        scanned_end = i + 1;
+        if (is_authentic(c)) {
+            found_auth_idx = i;
+            if (!rescue::IsCommitmentExpired(c.height, at_height, params)) {
+                res.active = std::move(c);
+                res.active_index = i;
+            }
             break;
+        }
+    }
+
+    if (scanned_end > scan_start || scan_start == lo) {
+        LOCK(m_auth_cache_mutex);
+        auto it = m_auth_cache.find(aid);
+        if (scan_start == lo) {
+            if (it == m_auth_cache.end()) {
+                if (m_auth_cache.size() >= MAX_AUTH_CACHE_AIDS && !m_auth_cache_order.empty()) {
+                    m_auth_cache.erase(m_auth_cache_order.front());
+                    m_auth_cache_order.pop_front();
+                }
+                m_auth_cache_order.push_back(aid);
+                AuthScanCache fresh;
+                fresh.scanned_start = lo;
+                fresh.scanned_end = scanned_end;
+                if (found_auth_idx) fresh.authentic_indices.push_back(*found_auth_idx);
+                fresh.order_it = std::prev(m_auth_cache_order.end());
+                m_auth_cache.emplace(aid, std::move(fresh));
+            } else {
+                it->second.scanned_start = lo;
+                it->second.scanned_end = scanned_end;
+                it->second.authentic_indices.clear();
+                if (found_auth_idx) it->second.authentic_indices.push_back(*found_auth_idx);
+            }
+        } else if (it != m_auth_cache.end() && it->second.scanned_end == scan_start) {
+            it->second.scanned_end = scanned_end;
+            if (found_auth_idx) {
+                it->second.authentic_indices.push_back(*found_auth_idx);
+            }
         }
     }
     return res;
@@ -169,7 +289,13 @@ uint256 RescueDB::GetBestBlock() const
 
 bool RescueDB::SetBestBlock(const uint256& block_hash)
 {
-    return m_db->Write(DB_RESCUE_BEST, block_hash);
+    if (!m_db->Write(DB_RESCUE_BEST, block_hash)) {
+        return false;
+    }
+    LOCK(m_auth_cache_mutex);
+    m_auth_cache.clear();
+    m_auth_cache_order.clear();
+    return true;
 }
 
 bool RescueDB::Sync()
@@ -198,6 +324,7 @@ bool RescueDB::ApplyBlock(
         CDBBatch batch{*m_db};
         batch.Write(std::make_pair(DB_RESCUE_UNDO, block_hash), undo);
         batch.Write(DB_RESCUE_BEST, block_hash);
+        batch.Write(DB_RESCUE_VERSION, SCHEMA_VERSION);
         return m_db->WriteBatch(batch);
     }
 
@@ -217,8 +344,7 @@ bool RescueDB::ApplyBlock(
 
     // Apply first-time consumptions BEFORE appending same-block commitments so
     // an AID consumed in this block ignores any post-consumption commitments in
-    // the same block, and keep strict monotonic height per AID (same-block
-    // duplicate commitments to an identical AID can never win over the first one).
+    // the same block.
     undo.newly_consumed_aids.reserve(delta.newly_consumed.size());
     for (const auto& [aid, consumed_idx] : delta.newly_consumed) {
         auto& meta = get_or_load(aid);
@@ -235,13 +361,22 @@ bool RescueDB::ApplyBlock(
         }
     }
 
+    std::set<RescueTripleKey> in_block_triples;
     for (const auto& entry : delta.appended) {
         auto& meta = get_or_load(entry.aid);
         // Spec section 3.4: once an AID is consumed, later commitments are ignored forever.
         if (meta.consumed) {
             continue;
         }
-        // Keep ALL same-block commitments in exact (height, tx_pos, vout_pos) order
+        // Ignore exact (AID, SDP, R) triple replays so an adversary cannot re-submit
+        // an owner's expired/dead commitment ahead of a replacement to permanently freeze the AID.
+        const RescueTripleKey tkey{entry.aid, entry.commitment.sdp, entry.commitment.root};
+        if (in_block_triples.count(tkey) > 0 || m_db->Exists(std::make_pair(DB_RESCUE_TRIPLE, tkey))) {
+            continue;
+        }
+        in_block_triples.insert(tkey);
+
+        // Keep all distinct same-block commitments in exact (height, tx_pos, vout_pos) order
         // so an attacker cannot squat an AID with a junk SDP at lower tx_pos in the
         // same block (H1); heights remain monotonically non-decreasing for binary search.
         const uint32_t idx = meta.count;
@@ -254,6 +389,7 @@ bool RescueDB::ApplyBlock(
     CDBBatch batch{*m_db};
     for (const auto& [aid, idx, commit] : new_commits) {
         batch.Write(MakeCommitKey(aid, idx), commit);
+        batch.Write(MakeTripleKey(aid, commit.sdp, commit.root), uint8_t{1});
     }
     for (const auto& [aid, meta] : dirty_meta) {
         if (!meta.Empty()) {
@@ -262,6 +398,7 @@ bool RescueDB::ApplyBlock(
     }
     batch.Write(std::make_pair(DB_RESCUE_UNDO, block_hash), undo);
     batch.Write(DB_RESCUE_BEST, block_hash);
+    batch.Write(DB_RESCUE_VERSION, SCHEMA_VERSION);
     return m_db->WriteBatch(batch);
 }
 
@@ -297,7 +434,7 @@ bool RescueDB::RevertBlock(const uint256& block_hash, const uint256& prev_block_
         return &inserted->second;
     };
 
-    std::vector<std::pair<uint256, uint32_t>> erased_commits;
+    std::vector<std::tuple<uint256, uint32_t, uint256, uint256>> erased_commits;
     erased_commits.reserve(undo_opt->appended_aids.size());
 
     // Validate all mutations in memory first; never write partial corruption on failure.
@@ -308,7 +445,13 @@ bool RescueDB::RevertBlock(const uint256& block_hash, const uint256& prev_block_
             return false;
         }
         meta->count -= 1;
-        erased_commits.emplace_back(*rit, meta->count);
+        rescue::RescueCommitment popped_commit;
+        if (!m_db->Read(MakeCommitKey(*rit, meta->count), popped_commit)) {
+            LogPrintf("ERROR: RescueDB::RevertBlock(): missing popped commitment %u for AID %s\n",
+                      meta->count, rit->GetHex());
+            return false;
+        }
+        erased_commits.emplace_back(*rit, meta->count, popped_commit.sdp, popped_commit.root);
         if (meta->count == 0) {
             meta->last_height = 0;
         } else {
@@ -334,8 +477,9 @@ bool RescueDB::RevertBlock(const uint256& block_hash, const uint256& prev_block_
     }
 
     CDBBatch batch{*m_db};
-    for (const auto& [aid, idx] : erased_commits) {
+    for (const auto& [aid, idx, sdp, root] : erased_commits) {
         batch.Erase(MakeCommitKey(aid, idx));
+        batch.Erase(MakeTripleKey(aid, sdp, root));
     }
     for (const auto& [aid, meta] : dirty_meta) {
         if (meta.Empty()) {
@@ -346,7 +490,21 @@ bool RescueDB::RevertBlock(const uint256& block_hash, const uint256& prev_block_
     }
     batch.Erase(std::make_pair(DB_RESCUE_UNDO, block_hash));
     batch.Write(DB_RESCUE_BEST, prev_block_hash);
-    return m_db->WriteBatch(batch);
+    if (!m_db->WriteBatch(batch)) {
+        return false;
+    }
+
+    if (!dirty_meta.empty()) {
+        LOCK(m_auth_cache_mutex);
+        for (const auto& [aid, _] : dirty_meta) {
+            auto it = m_auth_cache.find(aid);
+            if (it != m_auth_cache.end()) {
+                m_auth_cache_order.erase(it->second.order_it);
+                m_auth_cache.erase(it);
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace node

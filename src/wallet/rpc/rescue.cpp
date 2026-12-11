@@ -344,11 +344,76 @@ RPCHelpMan postrescuecommitment()
                         return pq_attempt;
                     }
                 }
+                // H3 residual guard: collect scriptPubKeys of all locked coins (including
+                // rescue-plan inputs) so legacy fallback never spends a newly received
+                // unlocked coin at a rescue-plan address and exposes its type 0x01 pubkey.
+                std::vector<COutPoint> locked_ops;
+                pwallet->ListLockedCoins(locked_ops);
+                std::set<CScript> locked_spks;
+                for (const COutPoint& op : locked_ops) {
+                    if (const CWalletTx* wtx = pwallet->GetWalletTx(op.hash)) {
+                        if (op.n < wtx->tx->vout.size()) {
+                            locked_spks.insert(wtx->tx->vout[op.n].scriptPubKey);
+                        }
+                    }
+                }
                 CCoinControl cc;
                 if (pq_active) {
                     cc.m_change_type = OutputType::BECH32_PQ;
                 }
-                return CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                if (locked_spks.empty()) {
+                    return CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                }
+
+                CoinFilterParams fb_filter;
+                fb_filter.only_spendable = true;
+                fb_filter.skip_locked = true;
+                const auto fb_avail = AvailableCoins(*pwallet, nullptr, std::nullopt, fb_filter);
+                std::vector<COutput> safe_candidates;
+                bool skipped_locked_addr_coin = false;
+                for (const COutput& out : fb_avail.All()) {
+                    if (locked_spks.count(out.txout.scriptPubKey) > 0) {
+                        skipped_locked_addr_coin = true;
+                        continue;
+                    }
+                    if (!out.safe) continue;
+                    safe_candidates.push_back(out);
+                }
+                if (!skipped_locked_addr_coin) {
+                    return CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                }
+                if (safe_candidates.empty()) {
+                    return util::Error{_(
+                        "Insufficient funds: refused to spend unlocked coin(s) sharing a locked rescue-plan address "
+                        "(spending them would publish that address's pubkey / type 0x01 secret). "
+                        "Fund a separate address or P2WPQH address instead.")};
+                }
+                std::sort(safe_candidates.begin(), safe_candidates.end(),
+                          [](const COutput& a, const COutput& b) { return a.txout.nValue > b.txout.nValue; });
+                cc.m_allow_other_inputs = false;
+                const CFeeRate min_rate = GetMinimumFeeRate(*pwallet, cc, /*feeCalc=*/nullptr);
+                constexpr size_t MAX_FALLBACK_INPUTS = 250;
+                CAmount selected_val = 0;
+                int64_t selected_vb = 200;
+                const size_t limit = std::min(safe_candidates.size(), MAX_FALLBACK_INPUTS);
+                bilingual_str last_err{_(
+                    "Insufficient funds outside locked rescue-plan addresses; "
+                    "fund a separate address or P2WPQH address to post the commitment.")};
+                for (size_t i = 0; i < limit; ++i) {
+                    cc.Select(safe_candidates[i].outpoint);
+                    selected_val += safe_candidates[i].txout.nValue;
+                    selected_vb += safe_candidates[i].input_bytes > 0
+                        ? safe_candidates[i].input_bytes
+                        : (rescue::IsP2WPQHScript(safe_candidates[i].txout.scriptPubKey) ? 2050 : 150);
+                    const CAmount est_fee = min_rate.GetFee(selected_vb);
+                    if (selected_val < burn_amount + est_fee && i + 1 < limit) {
+                        continue;
+                    }
+                    auto attempt = CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                    if (attempt) return attempt;
+                    last_err = util::ErrorString(attempt);
+                }
+                return util::Error{last_err};
             };
             auto created = build_commit_tx();
             if (!created) {
@@ -400,6 +465,7 @@ RPCHelpMan buildrescueplan()
                 }},
                 {"lock_inputs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Persistently lock all inputs included in the plan so normal spends and postrescuecommitment cannot invalidate the reveal set"},
                 {"acknowledge_seed_reveal", RPCArg::Type::BOOL, RPCArg::Default{false}, "Required (true) for secret_type=\"seed\" to acknowledge on-chain master seed disclosure and confirm dest_pq_address uses a completely independent seed"},
+                {"allow_duplicate_aid", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow creating a plan for an AID that already has locked plan inputs or an unexpired/pending commitment (still refuses consumed AIDs)"},
             }},
         },
         RPCResult{
@@ -410,6 +476,9 @@ RPCHelpMan buildrescueplan()
                 {RPCResult::Type::STR, "warning", "secrecy and operational guidance"},
                 {RPCResult::Type::NUM, "locked_inputs", "number of plan inputs persistently locked in the wallet"},
                 {RPCResult::Type::NUM, "exposed_input_count", "number of key-mode inputs whose pubkey/script was already seen spent by this wallet"},
+                {RPCResult::Type::ARR, "existing_commitment_aids", "AIDs for which an existing unexpired/pending commitment or prior locked plan was detected (only populated when allow_duplicate_aid=true)", {
+                    {RPCResult::Type::STR_HEX, "", "32-byte AID (wire-order hex)"},
+                }},
                 {RPCResult::Type::ARR, "fee_rates_sat_vb", "committed fee tiers", {
                     {RPCResult::Type::NUM, "", "fee rate in sat/vB"},
                 }},
@@ -463,6 +532,7 @@ RPCHelpMan buildrescueplan()
             }
             const bool lock_inputs = options.exists("lock_inputs") ? options["lock_inputs"].get_bool() : true;
             const bool ack_seed_reveal = options.exists("acknowledge_seed_reveal") ? options["acknowledge_seed_reveal"].get_bool() : false;
+            const bool allow_duplicate_aid = options.exists("allow_duplicate_aid") ? options["allow_duplicate_aid"].get_bool() : false;
 
             // Fail closed before doing any key derivation or signing if PQ or rescue is inactive (H2).
             const Consensus::Params& cp = Params().GetConsensus();
@@ -587,7 +657,7 @@ RPCHelpMan buildrescueplan()
                 }
             };
             std::vector<PlanGroup> groups;
-            bool warn_derivation_scope = (stype_str == "seed");
+            bool warn_derivation_scope = (stype_str != "key");
             int64_t exposed_input_count = 0;
 
             if (stype_str == "key") {
@@ -657,9 +727,69 @@ RPCHelpMan buildrescueplan()
                 }
             }
 
+            // Collect locked coin scriptPubKeys and pending unconfirmed rescue commitments
+            // so buildrescueplan warns/refuses when creating a second plan for an AID
+            // that already has a locked plan or active commitment.
+            std::vector<COutPoint> existing_locked_ops;
+            pwallet->ListLockedCoins(existing_locked_ops);
+            std::set<CScript> locked_spks;
+            for (const COutPoint& op : existing_locked_ops) {
+                if (const CWalletTx* wtx = pwallet->GetWalletTx(op.hash)) {
+                    if (op.n < wtx->tx->vout.size()) {
+                        locked_spks.insert(wtx->tx->vout[op.n].scriptPubKey);
+                    }
+                }
+            }
+            std::set<std::string> pending_commit_aids;
+            const std::string commit_prefix{"rescue-commitment:"};
+            for (const auto& [_, wtx] : pwallet->mapWallet) {
+                if (wtx.isAbandoned() || pwallet->GetTxDepthInMainChain(wtx) != 0) continue;
+                auto it = wtx.mapValue.find("comment");
+                if (it != wtx.mapValue.end() && it->second.rfind(commit_prefix, 0) == 0) {
+                    pending_commit_aids.insert(it->second.substr(commit_prefix.size()));
+                }
+            }
+
             UniValue plans_arr(UniValue::VARR);
             std::vector<COutPoint> outpoints_to_lock;
+            std::vector<std::string> existing_commitment_aids;
             for (PlanGroup& g : groups) {
+                const uint256 aid = rescue::ComputeAid(g.secret_type, g.secret);
+                const std::string aid_hex = HexStr(aid);
+                const auto aid_status = pwallet->chain().getRescueAidStatus(
+                    aid,
+                    [&](const uint256& sdp_c, const uint256& root_c) {
+                        return rescue::ComputeSdp(g.secret_type, g.secret, root_c) == sdp_c;
+                    });
+                if (aid_status == interfaces::Chain::RescueAidStatus::CONSUMED) {
+                    throw JSONRPCError(RPC_WALLET_ERROR,
+                        "REFUSED: AID " + aid_hex + " is already consumed on-chain; a second commitment for this AID can never become active.");
+                }
+                bool has_locked_same_key = false;
+                if (g.secret_type == rescue::SECRET_KEY) {
+                    for (const COutput& out : g.inputs) {
+                        if (locked_spks.count(out.txout.scriptPubKey) > 0) {
+                            has_locked_same_key = true;
+                            break;
+                        }
+                    }
+                }
+                const bool has_onchain_active = (aid_status == interfaces::Chain::RescueAidStatus::UNEXPIRED_AUTHENTIC);
+                const bool has_pending_commit = (pending_commit_aids.count(aid_hex) > 0);
+                const bool is_duplicate_aid = has_onchain_active || has_pending_commit || has_locked_same_key;
+                if (is_duplicate_aid && !allow_duplicate_aid) {
+                    const std::string cause = has_onchain_active
+                        ? "already has an unexpired authentic commitment on-chain"
+                        : (has_pending_commit
+                            ? "already has an unconfirmed commitment transaction in this wallet"
+                            : "already has locked coins from an earlier rescue plan in this wallet");
+                    throw JSONRPCError(RPC_WALLET_ERROR,
+                        "REFUSED: AID " + aid_hex + " " + cause + ". "
+                        "A second commitment for the same AID cannot become active until the existing one expires. "
+                        "If uncommitted, unlock prior plan inputs with lockunspent to rebuild a single combined plan, "
+                        "or pass \"allow_duplicate_aid\": true only if intentionally preparing a post-expiry replacement.");
+                }
+
                 // Partition large input sets for a single AID into multiple reveal transactions
                 // committed into ONE shared sorted Merkle root R (M5) so all batches share the
                 // same AID commitment without conflicting commitments.
@@ -775,7 +905,6 @@ RPCHelpMan buildrescueplan()
 
                 const auto tree = rescue::BuildSortedMerkleTree(leaves);
                 CHECK_NONFATAL(tree.has_value());
-                const uint256 aid = rescue::ComputeAid(g.secret_type, g.secret);
                 const uint256 sdp = rescue::ComputeSdp(g.secret_type, g.secret, tree->root);
                 const CScript mrc = rescue::BuildCommitmentScript(aid, sdp, tree->root);
 
@@ -853,6 +982,9 @@ RPCHelpMan buildrescueplan()
                 pobj.pushKV("batch_count", static_cast<int64_t>(included_batches.size()));
                 pobj.pushKV("input_value", ValueFromAmount(group_total_in));
                 pobj.pushKV("variants", std::move(variants));
+                if (is_duplicate_aid) {
+                    existing_commitment_aids.push_back(aid_hex);
+                }
                 plans_arr.push_back(std::move(pobj));
             }
 
@@ -871,8 +1003,16 @@ RPCHelpMan buildrescueplan()
             if (exposed_input_count > 0) {
                 warning_msg += strprintf(" WARNING: %lld key-mode input(s) appear already exposed on-chain (reused address) and are vulnerable after H_bg + W; prefer migratetopq before H_bg or secret_type=\"node\" if HD-derived.", exposed_input_count);
             }
+            if (!existing_commitment_aids.empty()) {
+                warning_msg += strprintf(" WARNING: %zu plan AID(s) already have an existing commitment or locked plan; a new commitment for the same AID will NOT become active until the earlier one expires.", existing_commitment_aids.size());
+            }
             if (warn_derivation_scope) {
-                warning_msg += " Ensure all reveal transactions committed under this AID confirm within the grace window (W) of the first reveal.";
+                warning_msg += " Ensure all reveal transactions committed under this AID confirm before max(H_bg + W, first_reveal_height + D) and before commitment expiry; after that deadline, unspent keys below the revealed secret can be claimed via type 0x01 key secrets.";
+            }
+
+            UniValue existing_aids_out(UniValue::VARR);
+            for (const std::string& a : existing_commitment_aids) {
+                existing_aids_out.push_back(a);
             }
 
             UniValue res(UniValue::VOBJ);
@@ -882,6 +1022,7 @@ RPCHelpMan buildrescueplan()
             res.pushKV("warning", warning_msg);
             res.pushKV("locked_inputs", locked_count);
             res.pushKV("exposed_input_count", exposed_input_count);
+            res.pushKV("existing_commitment_aids", std::move(existing_aids_out));
             res.pushKV("fee_rates_sat_vb", std::move(rates_out));
             res.pushKV("plans", std::move(plans_arr));
             return res;

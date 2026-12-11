@@ -35,6 +35,7 @@
 #include <node/interface_ui.h>
 #include <node/mini_miner.h>
 #include <node/miner.h>
+#include <node/rescue_db.h>
 #include <node/transaction.h>
 #include <node/types.h>
 #include <node/warnings.h>
@@ -858,6 +859,31 @@ public:
     bool hasAssumedValidChain() override
     {
         return chainman().IsSnapshotActive();
+    }
+    RescueAidStatus getRescueAidStatus(
+        const uint256& aid,
+        const std::function<bool(const uint256& sdp, const uint256& root)>& is_authentic) override
+    {
+        LOCK(::cs_main);
+        Chainstate& active = chainman().ActiveChainstate();
+        const node::RescueDB* rdb = active.GetRescueDB();
+        const CBlockIndex* tip = active.m_chain.Tip();
+        if (!rdb || !tip) return RescueAidStatus::NONE;
+        rescue::CommitmentAuthFn auth_fn = nullptr;
+        if (is_authentic) {
+            auth_fn = [&is_authentic](const rescue::RescueCommitment& c) {
+                return is_authentic(c.sdp, c.root);
+            };
+        }
+        const auto res = rdb->LookupActiveCommitment(
+            aid, tip->nHeight + 1, chainman().GetConsensus(), std::nullopt, auth_fn);
+        if (res.consumed_in_db) {
+            return RescueAidStatus::CONSUMED;
+        }
+        if (res.active.has_value()) {
+            return RescueAidStatus::UNEXPIRED_AUTHENTIC;
+        }
+        return RescueAidStatus::NONE;
     }
 
     NodeContext* context() override { return &m_node; }

@@ -8,11 +8,16 @@
 #include <consensus/params.h>
 #include <consensus/rescue.h>
 #include <dbwrapper.h>
+#include <sync.h>
 #include <uint256.h>
 
+#include <cstdint>
 #include <limits>
+#include <list>
+#include <map>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace node {
 
@@ -21,19 +26,42 @@ namespace node {
  *  so CDiskBlockIndex and chainstate/ remain 100% compatible with unmodified
  *  pre-v29 datadirs.
  *
- *  Storage layout (O(1) append/revert, O(log N) active lookup):
- *  - ('M', aid)        -> RescueAidMeta (count, consumed, consumed_height, consumed_index, last_height)
- *  - ('C', aid, idx)   -> RescueCommitment (strictly increasing height per AID)
- *  - ('U', block_hash) -> RescueBlockUndo (always written with prev_block_hash for crash rewind)
- *  - 'B'               -> uint256 best_block_hash
+ *  Storage layout (O(1) append/revert, amortized O(log N) active lookup):
+ *  - 'V'                    -> uint32_t schema_version (SCHEMA_VERSION)
+ *  - ('M', aid)             -> RescueAidMeta (count, consumed, consumed_height, consumed_index, last_height)
+ *  - ('C', aid, idx)        -> RescueCommitment (non-decreasing height per AID)
+ *  - ('T', aid, sdp, root)  -> uint8_t{1} (triple dedup set preventing stale commitment replay)
+ *  - ('U', block_hash)      -> RescueBlockUndo (always written with prev_block_hash for crash rewind)
+ *  - 'B'                    -> uint256 best_block_hash
  */
 class RescueDB
 {
+public:
+    //! Persistent schema version stored under key 'V'.
+    //! Unversioned (0): legacy pre-H1 format without RescueCommitment::root.
+    //! Version 2: 100-byte MRC v1 (RescueCommitment::root) + ('T', aid, sdp, root) triple dedup index.
+    static constexpr uint32_t SCHEMA_VERSION{2};
+
 private:
+    struct AuthScanCache {
+        uint32_t scanned_start{0};
+        uint32_t scanned_end{0};
+        std::vector<uint32_t> authentic_indices;
+        std::list<uint256>::iterator order_it;
+    };
+
+    static constexpr size_t MAX_AUTH_CACHE_AIDS{4096};
+
     std::unique_ptr<CDBWrapper> m_db;
+    mutable Mutex m_auth_cache_mutex;
+    mutable std::map<uint256, AuthScanCache> m_auth_cache GUARDED_BY(m_auth_cache_mutex);
+    mutable std::list<uint256> m_auth_cache_order GUARDED_BY(m_auth_cache_mutex);
 
 public:
     explicit RescueDB(const DBParams& db_params);
+
+    //! Return persisted schema version (0 if absent / legacy unversioned DB).
+    uint32_t GetSchemaVersion() const;
 
     //! Read persistent commitment/consumption state for an AID (capped to max_commitments for RPC safety).
     std::optional<rescue::RescueAidState> ReadAidState(

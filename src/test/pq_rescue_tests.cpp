@@ -269,6 +269,10 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     const uint256 root_owner = ParseRawHex256("dd" + std::string(62, '4'));
     const uint256 sdp_attacker = ParseRawHex256("cc" + std::string(62, '3'));
     const uint256 root_attacker = ParseRawHex256("ee" + std::string(62, '5'));
+    const uint256 sdp_attacker2 = ParseRawHex256("c2" + std::string(62, '3'));
+    const uint256 root_attacker2 = ParseRawHex256("e2" + std::string(62, '5'));
+
+    BOOST_CHECK_EQUAL(db.GetSchemaVersion(), node::RescueDB::SCHEMA_VERSION);
 
     auto make_bhash = [](int h) {
         HashWriter hw;
@@ -293,13 +297,15 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     BOOST_CHECK(!rescue::CommitmentExpiryHeight(100, p_pre).has_value());
     BOOST_CHECK(!rescue::IsCommitmentExpired(100, 600000, p_pre));
 
-    // Later attacker commitments at height 500 (including two in the same block) are both stored
-    // (H1: same-block commitments must all be retained so squatting at lower tx_pos cannot erase
-    // an owner's commitment at higher tx_pos), and do not displace owner's commitment at 100.
+    // Later distinct attacker commitments at height 500 (including two distinct ones in the same block)
+    // are both stored (H1: same-block commitments must all be retained so squatting at lower tx_pos cannot
+    // erase an owner's commitment at higher tx_pos), while an exact duplicate triple in the same block is
+    // deduplicated (F2), and neither displaces owner's commitment at 100.
     {
         rescue::RescueBlockDelta d;
         d.appended.push_back({aid, rescue::RescueCommitment{500, 0, 0, sdp_attacker, root_attacker}});
-        d.appended.push_back({aid, rescue::RescueCommitment{500, 1, 0, sdp_attacker, root_attacker}});
+        d.appended.push_back({aid, rescue::RescueCommitment{500, 1, 0, sdp_attacker, root_attacker}}); // exact duplicate -> ignored
+        d.appended.push_back({aid, rescue::RescueCommitment{500, 2, 0, sdp_attacker2, root_attacker2}});
         BOOST_REQUIRE(db.ApplyBlock(make_bhash(500), make_bhash(100), 500, d));
     }
 
@@ -751,6 +757,203 @@ BOOST_AUTO_TEST_CASE(rescue_mrr_chunking_and_standardness_policy)
     const std::vector<unsigned char> tiny_overreserve{'M', 'R', 'R', 0x01, 0xfd, 0x00, 0x10};
     BOOST_CHECK(!rescue::DecodeRevealPayload(tiny_overreserve, bad_claims, bad_err));
     BOOST_CHECK(bad_claims.empty());
+}
+
+BOOST_AUTO_TEST_CASE(rescue_db_triple_dedup_auth_cache_and_schema_version)
+{
+    auto make_bhash = [](int tag, int h) {
+        HashWriter hw;
+        hw << std::string{"blk"} << tag << h;
+        return hw.GetSHA256();
+    };
+    auto make_hash = [](const std::string& tag, uint32_t i) {
+        HashWriter hw;
+        hw << tag << i;
+        return hw.GetSHA256();
+    };
+
+    // 1) F2: Stale (AID, SDP, R) triple replay deduplication + clean RevertBlock rollback.
+    {
+        node::RescueDB db{DBParams{
+            .path = "",
+            .cache_bytes = 1 << 20,
+            .memory_only = true,
+            .wipe_data = true,
+            .obfuscate = false,
+        }};
+        const auto params = MakeTestParams(/*h_r=*/10, /*h_bg=*/110, /*d=*/5, /*e=*/20, /*w=*/10, /*l=*/10);
+        const uint256 aid = make_hash("aid-f2", 1);
+        const uint256 sdp_dead = make_hash("sdp-dead", 1);
+        const uint256 root_dead = make_hash("root-dead", 1);
+        const uint256 sdp_fresh = make_hash("sdp-fresh", 2);
+        const uint256 root_fresh = make_hash("root-fresh", 2);
+
+        // Block 100: owner posts (aid, sdp_dead, root_dead). Expires at max(100, 110) + 20 = 130.
+        {
+            rescue::RescueBlockDelta d;
+            d.appended.push_back({aid, rescue::RescueCommitment{100, 1, 0, sdp_dead, root_dead}});
+            BOOST_REQUIRE(db.ApplyBlock(make_bhash(1, 100), uint256{}, 100, d));
+        }
+
+        // Block 130 (after expiry): attacker replays identical (aid, sdp_dead, root_dead) at tx_pos=0
+        // ahead of owner's replacement (aid, sdp_fresh, root_fresh) at tx_pos=1.
+        {
+            rescue::RescueBlockDelta d;
+            d.appended.push_back({aid, rescue::RescueCommitment{130, 0, 0, sdp_dead, root_dead}});
+            d.appended.push_back({aid, rescue::RescueCommitment{130, 1, 0, sdp_fresh, root_fresh}});
+            BOOST_REQUIRE(db.ApplyBlock(make_bhash(1, 130), make_bhash(1, 100), 130, d));
+        }
+
+        // Only 2 total commitments exist (dead@100 + fresh@130); stale replay was ignored!
+        auto st = db.ReadAidState(aid);
+        BOOST_REQUIRE(st.has_value());
+        BOOST_CHECK_EQUAL(st->commitments.size(), 2U);
+        BOOST_CHECK(st->commitments[1].sdp == sdp_fresh);
+        BOOST_CHECK(st->commitments[1].root == root_fresh);
+
+        // Even though BOTH (sdp_dead, root_dead) and (sdp_fresh, root_fresh) pass is_authentic,
+        // active lookup at height 135 selects the fresh replacement at index 1!
+        auto auth_both = [&](const rescue::RescueCommitment& c) {
+            return (c.sdp == sdp_dead && c.root == root_dead) ||
+                   (c.sdp == sdp_fresh && c.root == root_fresh);
+        };
+        const auto act = db.LookupActiveCommitment(aid, 135, params, std::nullopt, auth_both);
+        BOOST_REQUIRE(act.found && act.has_unexpired && act.active.has_value());
+        BOOST_CHECK_EQUAL(act.active_index, 1U);
+        BOOST_CHECK(act.active->sdp == sdp_fresh);
+
+        // Reorg back past block 100 removes the 'T' dedup marker so a competing fork can index it cleanly.
+        BOOST_REQUIRE(db.RevertBlock(make_bhash(1, 130), make_bhash(1, 100)));
+        BOOST_REQUIRE(db.RevertBlock(make_bhash(1, 100), uint256{}));
+        {
+            rescue::RescueBlockDelta d;
+            d.appended.push_back({aid, rescue::RescueCommitment{100, 0, 0, sdp_dead, root_dead}});
+            BOOST_REQUIRE(db.ApplyBlock(make_bhash(2, 100), uint256{}, 100, d));
+        }
+        st = db.ReadAidState(aid);
+        BOOST_REQUIRE(st.has_value());
+        BOOST_CHECK_EQUAL(st->commitments.size(), 1U);
+    }
+
+    // 2) F1: Per-AID authentic-index cache avoids O(N) re-scans under stacked junk commitments.
+    {
+        node::RescueDB db{DBParams{
+            .path = "",
+            .cache_bytes = 1 << 20,
+            .memory_only = true,
+            .wipe_data = true,
+            .obfuscate = false,
+        }};
+        const auto params = MakeTestParams(/*h_r=*/1, /*h_bg=*/1000, /*d=*/5, /*e=*/63000, /*w=*/10, /*l=*/10);
+        const uint256 aid_spam = make_hash("aid-spam", 1);
+        const uint256 aid_junk = make_hash("aid-junk", 2);
+        const uint256 sdp_real = make_hash("sdp-real", 999);
+        const uint256 root_real = make_hash("root-real", 999);
+
+        // Block 10: stack 200 distinct junk commitments on aid_spam, 100 on aid_junk, then 1 real on aid_spam.
+        {
+            rescue::RescueBlockDelta d;
+            for (uint32_t i = 0; i < 200; ++i) {
+                d.appended.push_back({aid_spam, rescue::RescueCommitment{10, i, 0, make_hash("jsdp", i), make_hash("jroot", i)}});
+            }
+            d.appended.push_back({aid_spam, rescue::RescueCommitment{10, 200, 0, sdp_real, root_real}});
+            for (uint32_t i = 0; i < 100; ++i) {
+                d.appended.push_back({aid_junk, rescue::RescueCommitment{10, 300 + i, 0, make_hash("ksdp", i), make_hash("kroot", i)}});
+            }
+            BOOST_REQUIRE(db.ApplyBlock(make_bhash(3, 10), uint256{}, 10, d));
+        }
+
+        size_t spam_auth_calls = 0;
+        auto spam_auth = [&](const rescue::RescueCommitment& c) {
+            ++spam_auth_calls;
+            return c.sdp == sdp_real && c.root == root_real;
+        };
+        const auto r0 = db.LookupActiveCommitment(aid_spam, 1005, params, std::nullopt, spam_auth);
+        BOOST_REQUIRE(r0.active.has_value());
+        BOOST_CHECK_EQUAL(r0.active_index, 200U);
+        BOOST_CHECK_EQUAL(spam_auth_calls, 201U);
+
+        // 10 repeated lookups hit the cached authentic index with ZERO additional is_authentic calls!
+        for (int h = 1005; h < 1015; ++h) {
+            const auto rk = db.LookupActiveCommitment(aid_spam, h, params, std::nullopt, spam_auth);
+            BOOST_REQUIRE(rk.active.has_value());
+            BOOST_CHECK_EQUAL(rk.active_index, 200U);
+        }
+        BOOST_CHECK_EQUAL(spam_auth_calls, 201U);
+
+        // Junk-only AID: scans 100 once, then 5 repeated calls execute 0 additional hashes.
+        size_t junk_auth_calls = 0;
+        auto junk_auth = [&](const rescue::RescueCommitment& c) {
+            ++junk_auth_calls;
+            return c.sdp == sdp_real && c.root == root_real;
+        };
+        const auto j0 = db.LookupActiveCommitment(aid_junk, 1005, params, std::nullopt, junk_auth);
+        BOOST_CHECK(j0.found && j0.has_unexpired && !j0.active.has_value());
+        BOOST_CHECK_EQUAL(junk_auth_calls, 100U);
+        for (int k = 0; k < 5; ++k) {
+            const auto jk = db.LookupActiveCommitment(aid_junk, 1005 + k, params, std::nullopt, junk_auth);
+            BOOST_CHECK(jk.found && jk.has_unexpired && !jk.active.has_value());
+        }
+        BOOST_CHECK_EQUAL(junk_auth_calls, 100U);
+
+        // Block 11: owner appends authentic commitment at index 100 on aid_junk -> only index 100 is hashed!
+        {
+            rescue::RescueBlockDelta d;
+            d.appended.push_back({aid_junk, rescue::RescueCommitment{11, 0, 0, sdp_real, root_real}});
+            BOOST_REQUIRE(db.ApplyBlock(make_bhash(3, 11), make_bhash(3, 10), 11, d));
+        }
+        const auto j_hit = db.LookupActiveCommitment(aid_junk, 1016, params, std::nullopt, junk_auth);
+        BOOST_REQUIRE(j_hit.active.has_value());
+        BOOST_CHECK_EQUAL(j_hit.active_index, 100U);
+        BOOST_CHECK_EQUAL(junk_auth_calls, 101U);
+        const auto j_cached = db.LookupActiveCommitment(aid_junk, 1017, params, std::nullopt, junk_auth);
+        BOOST_REQUIRE(j_cached.active.has_value());
+        BOOST_CHECK_EQUAL(j_cached.active_index, 100U);
+        BOOST_CHECK_EQUAL(junk_auth_calls, 101U);
+
+        // RevertBlock invalidates the cache entry for aid_junk cleanly.
+        BOOST_REQUIRE(db.RevertBlock(make_bhash(3, 11), make_bhash(3, 10)));
+        const auto j_reverted = db.LookupActiveCommitment(aid_junk, 1017, params, std::nullopt, junk_auth);
+        BOOST_CHECK(j_reverted.found && j_reverted.has_unexpired && !j_reverted.active.has_value());
+    }
+
+    // 3) F3: Schema version detection distinguishes legacy unversioned DB (v0) from current v2 DB.
+    {
+        const fs::path db_dir = m_args.GetDataDirNet() / "rescue_schema_v_test";
+        {
+            // Simulate a legacy unversioned v1 rescue/ DB containing only 'B' (no 'V' key).
+            CDBWrapper raw_db{DBParams{
+                .path = db_dir,
+                .cache_bytes = 1 << 18,
+                .memory_only = false,
+                .wipe_data = true,
+                .obfuscate = false,
+            }};
+            BOOST_REQUIRE(raw_db.Write(uint8_t{'B'}, make_bhash(9, 42)));
+        }
+        {
+            node::RescueDB legacy_db{DBParams{
+                .path = db_dir,
+                .cache_bytes = 1 << 18,
+                .memory_only = false,
+                .wipe_data = false,
+                .obfuscate = false,
+            }};
+            BOOST_CHECK(!legacy_db.GetBestBlock().IsNull());
+            BOOST_CHECK_EQUAL(legacy_db.GetSchemaVersion(), 0U);
+        }
+        {
+            node::RescueDB fresh_db{DBParams{
+                .path = db_dir,
+                .cache_bytes = 1 << 18,
+                .memory_only = false,
+                .wipe_data = true,
+                .obfuscate = false,
+            }};
+            BOOST_CHECK(fresh_db.GetBestBlock().IsNull());
+            BOOST_CHECK_EQUAL(fresh_db.GetSchemaVersion(), node::RescueDB::SCHEMA_VERSION);
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -391,6 +391,42 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         info = node.getrescuecommitment(aid_02.hex())
         assert_equal(len(info["commitments"]), 4)
 
+        # F2: Replaying an identical (AID, SDP, R) triple in a later block must be ignored
+        # (prevents adversary replaying an expired/dead commitment ahead of a replacement).
+        w.postrescuecommitment(aid_02.hex(), sdp_02.hex(), root_02.hex())
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 111
+        assert_equal(len(node.getrescuecommitment(aid_02.hex())["commitments"]), 4)
+
+        # F4 (H3 residual) & F5 (duplicate AID guard):
+        # Fund a brand-new unlocked coin to holder_legacy_addr AFTER holder_plan locked its original UTXOs.
+        w.sendtoaddress(holder_legacy_addr, 2.0)
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 112
+        # F4: postrescuecommitment MUST still refuse to spend the new unlocked coin at holder_legacy_addr
+        # (doing so would publish holder_legacy_addr's pubkey / type 0x01 secret!).
+        assert_raises_rpc_error(
+            -6,
+            "locked rescue-plan address",
+            w_holder.postrescuecommitment,
+            hp0["aid"],
+            hp0["sdp"],
+            hp0["reveal_set_root"],
+        )
+        # F5: buildrescueplan refuses a second plan for holder_legacy_addr (already has locked plan inputs)
+        # unless allow_duplicate_aid=True is explicitly provided.
+        assert_raises_rpc_error(
+            -4,
+            "already has locked coins",
+            w_holder.buildrescueplan,
+            dest_pq2,
+            {"secret_type": "key"},
+        )
+        dup_plan = w_holder.buildrescueplan(
+            dest_pq2,
+            {"secret_type": "key", "lock_inputs": False, "allow_duplicate_aid": True},
+        )
+        assert_equal(len(dup_plan["existing_commitment_aids"]), 1)
+        assert "existing commitment or locked plan" in dup_plan["warning"]
+
         # Advance to height 117 (next block = 118 == H_BG - L/10: mempool cutoff!)
         self.generatetoaddress(node, 117 - node.getblockcount(), pq_miner_addr)
         assert_equal(node.getblockcount(), 117)
@@ -531,6 +567,16 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         for hp in holder_plan["plans"]:
             assert_equal(node.getrescuecommitment(hp["aid"])["found"], True)
 
+        # F5: Now that another wallet (w) has posted an on-chain authentic commitment for
+        # holder_legacy_addr's AID, buildrescueplan detects it via RescueDB too!
+        assert_raises_rpc_error(
+            -4,
+            "unexpired authentic commitment on-chain",
+            w_holder.buildrescueplan,
+            dest_pq2,
+            {"secret_type": "key"},
+        )
+
         # Immature reveal rejected by broadcastrescuereveal (via MemPoolAccept)
         assert_raises_rpc_error(-26, "bad-txns-rescue-commitment-immature", w_holder.broadcastrescuereveal, holder_plan, 1)
 
@@ -554,6 +600,16 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         for hp in holder_plan["plans"]:
             assert_equal(node.getrescuecommitment(hp["aid"])["consumed"], True)
         assert w_dest.getbalance() > 4.49
+
+        # F5: Now that holder_legacy_addr's AID is CONSUMED on-chain, buildrescueplan refuses
+        # creating another plan for the remaining unlocked 2.0 MARS coin EVEN with allow_duplicate_aid=True!
+        assert_raises_rpc_error(
+            -4,
+            "already consumed on-chain",
+            w_holder.buildrescueplan,
+            dest_pq2,
+            {"secret_type": "key", "allow_duplicate_aid": True},
+        )
 
         # Verify buildrescueplan strictly refuses type 0x03 paying to an address derived from the SAME seed
         # (even when acknowledge_seed_reveal=True), AND refuses without acknowledge_seed_reveal=True (M1)!
@@ -597,6 +653,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         empty_plan = w_dest.buildrescueplan(dest_pq2)
         assert_equal(empty_plan["version"], 1)
         assert_equal(empty_plan["plans"], [])
+        assert_equal(empty_plan["existing_commitment_aids"], [])
 
         self.log.info("feature_pq_rescue: ALL CHECKS PASSED")
 

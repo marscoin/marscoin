@@ -2150,6 +2150,12 @@ bool Chainstate::SyncRescueDB()
 
     const int min_height = GetRescueIndexMinHeight();
     uint256 rescue_best = m_rescue_db->GetBestBlock();
+    if (!rescue_best.IsNull() && m_rescue_db->GetSchemaVersion() != node::RescueDB::SCHEMA_VERSION) {
+        LogPrintf("SyncRescueDB(): rescue index schema version %u != expected %u; wiping and rebuilding from height %d\n",
+                  m_rescue_db->GetSchemaVersion(), node::RescueDB::SCHEMA_VERSION, min_height);
+        WipeRescueDB();
+        rescue_best = uint256{};
+    }
     if (tip->nHeight < min_height && rescue_best.IsNull()) {
         return true;
     }
@@ -3590,7 +3596,8 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                 size_t steps = 0;
                 std::string rsn, dbg;
                 // Skip redundant BIP32/key re-derivation on already-admitted MRR mempool txs (M6);
-                // commitment maturity/expiry/consumption/SDP checks still run in O(log N) per AID.
+                // commitment maturity/expiry/consumption/SDP checks run in amortized O(log N) per AID
+                // using RescueDB's per-AID authentic-index cache.
                 if (!rescue::ValidateBreakGlassTx(
                         mtx,
                         [&](size_t idx) -> const CTxOut& { return prevs[idx]; },
