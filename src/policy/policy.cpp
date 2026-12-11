@@ -133,23 +133,31 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
         if (rescue_active) {
-            uint256 aid_unused, sdp_unused;
+            uint256 aid_unused, sdp_unused, root_unused;
             // Canonical MRC v1 commitment outputs paying >= COMMIT_BURN may be
             // batched many-per-transaction by stateless aggregators (spec section 3.3).
-            if (rescue::ParseCommitmentOutput(txout, rescue_min_burn, aid_unused, sdp_unused)) {
+            if (rescue::ParseCommitmentOutput(txout, rescue_min_burn, aid_unused, sdp_unused, root_unused)) {
                 continue;
             }
         }
-        if (breakglass_active && txout.nValue == 0 && rescue::IsRevealScript(txout.scriptPubKey)) {
-            // Canonical value-0 MRR v1 reveal outputs are exempt from MAX_OP_RETURN_RELAY
-            // ONLY once break-glass (H_bg) is active AND payload decodes cleanly (P2-4 / P1-M3).
-            std::vector<unsigned char> payload;
-            std::vector<rescue::RescueClaim> claims;
-            std::string decode_err;
-            if (rescue::ExtractRevealPayload(txout.scriptPubKey, payload) &&
-                rescue::DecodeRevealPayload(payload, claims, decode_err)) {
-                nDataOut++;
-                continue;
+        if (rescue::IsRevealScript(txout.scriptPubKey)) {
+            if (!breakglass_active) {
+                // Reject MRR v1 reveal outputs by policy while break-glass is inactive
+                // so accidental early broadcast cannot leak secret X on P2P (L1).
+                reason = "rescue-reveal-inactive";
+                return false;
+            }
+            if (txout.nValue == 0) {
+                // Canonical value-0 MRR v1 reveal outputs are exempt from MAX_OP_RETURN_RELAY
+                // ONLY once break-glass (H_bg) is active AND payload decodes cleanly (P2-4 / P1-M3).
+                std::vector<unsigned char> payload;
+                std::vector<rescue::RescueClaim> claims;
+                std::string decode_err;
+                if (rescue::ExtractRevealPayload(txout.scriptPubKey, payload) &&
+                    rescue::DecodeRevealPayload(payload, claims, decode_err)) {
+                    nDataOut++;
+                    continue;
+                }
             }
         }
         if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType)) {

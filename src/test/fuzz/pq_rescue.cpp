@@ -38,11 +38,11 @@ FUZZ_TARGET(pq_rescue, .init = initialize_pq_rescue)
     // 1. Commitment script parsing and canonical round-trip.
     const CScript maybe_mrc = ConsumeScript(fdp);
     const CAmount val = fdp.ConsumeIntegralInRange<CAmount>(0, 10 * COIN);
-    uint256 aid_out, sdp_out;
-    if (rescue::ParseCommitmentOutput(CTxOut{val, maybe_mrc}, rescue::DEFAULT_COMMIT_BURN, aid_out, sdp_out)) {
+    uint256 aid_out, sdp_out, root_out;
+    if (rescue::ParseCommitmentOutput(CTxOut{val, maybe_mrc}, rescue::DEFAULT_COMMIT_BURN, aid_out, sdp_out, root_out)) {
         assert(rescue::IsCommitmentScript(maybe_mrc));
         assert(val >= rescue::DEFAULT_COMMIT_BURN);
-        assert(rescue::BuildCommitmentScript(aid_out, sdp_out) == maybe_mrc);
+        assert(rescue::BuildCommitmentScript(aid_out, sdp_out, root_out) == maybe_mrc);
     }
 
     // 2. Chunked MRR OP_RETURN script extraction + payload decode/re-encode canonical invariant.
@@ -132,7 +132,7 @@ FUZZ_TARGET(pq_rescue, .init = initialize_pq_rescue)
     auto lookup_aid = [&](const uint256& aid) -> std::optional<rescue::RescueAidState> {
         if (aid != known_aid) return std::nullopt;
         rescue::RescueAidState st;
-        st.commitments.push_back(rescue::RescueCommitment{50, 0, 0, known_sdp});
+        st.commitments.push_back(rescue::RescueCommitment{50, 0, 0, known_sdp, known_root});
         return st;
     };
     std::map<uint256, uint32_t> newly_consumed;

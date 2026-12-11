@@ -151,10 +151,10 @@ def compute_sdp(secret_type: int, secret: bytes, root: bytes) -> bytes:
     return tagged_hash("Marscoin/Rescue/sdp", bytes([secret_type]) + secret + root)
 
 
-def build_commitment_script(aid: bytes, sdp: bytes) -> bytes:
-    assert len(aid) == 32 and len(sdp) == 32
-    payload = COMMIT_MAGIC + aid + sdp
-    assert len(payload) == 68
+def build_commitment_script(aid: bytes, sdp: bytes, root: bytes) -> bytes:
+    assert len(aid) == 32 and len(sdp) == 32 and len(root) == 32
+    payload = COMMIT_MAGIC + aid + sdp + root
+    assert len(payload) == 100
     return b"\x6a" + script_push(payload)
 
 
@@ -242,8 +242,8 @@ def generate_vectors() -> dict:
     key_secret = bytes.fromhex("02" + "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
     aid_1 = compute_aid(SECRET_KEY, key_secret)
     sdp_1 = compute_sdp(SECRET_KEY, key_secret, root_1)
-    mrc_1 = build_commitment_script(aid_1, sdp_1)
-    assert len(mrc_1) == 70  # OP_RETURN (1) + push68 (1) + 68
+    mrc_1 = build_commitment_script(aid_1, sdp_1, root_1)
+    assert len(mrc_1) == 103  # OP_RETURN (1) + OP_PUSHDATA1 (1) + 0x64 (1) + 100
 
     claim_1 = {
         "type": SECRET_KEY,
@@ -266,7 +266,7 @@ def generate_vectors() -> dict:
     assert len(node_secret) == 64
     aid_2 = compute_aid(SECRET_BIP32_NODE, node_secret)
     sdp_2 = compute_sdp(SECRET_BIP32_NODE, node_secret, root_3)
-    mrc_2 = build_commitment_script(aid_2, sdp_2)
+    mrc_2 = build_commitment_script(aid_2, sdp_2, root_3)
 
     claim_2 = {
         "type": SECRET_BIP32_NODE,
@@ -285,7 +285,7 @@ def generate_vectors() -> dict:
     root_2, proofs_2 = build_sorted_merkle([d1, d2])
     aid_3 = compute_aid(SECRET_BIP32_SEED, seed)
     sdp_3 = compute_sdp(SECRET_BIP32_SEED, seed, root_2)
-    mrc_3 = build_commitment_script(aid_3, sdp_3)
+    mrc_3 = build_commitment_script(aid_3, sdp_3, root_2)
 
     return {
         "spec": "doc/quantum-emergency-rescue-v1.md",

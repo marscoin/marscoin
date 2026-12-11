@@ -140,14 +140,15 @@ BOOST_AUTO_TEST_CASE(rescue_reference_vectors)
         BOOST_CHECK_EQUAL(HexStr(aid), c["aid"].get_str());
         BOOST_CHECK_EQUAL(HexStr(sdp), c["sdp"].get_str());
 
-        const CScript mrc = rescue::BuildCommitmentScript(aid, sdp);
+        const CScript mrc = rescue::BuildCommitmentScript(aid, sdp, tree->root);
         BOOST_CHECK_EQUAL(HexStr(mrc), c["mrc_script_hex"].get_str());
 
-        uint256 parsed_aid, parsed_sdp;
-        BOOST_CHECK(!rescue::ParseCommitmentOutput(CTxOut{rescue::DEFAULT_COMMIT_BURN - 1, mrc}, rescue::DEFAULT_COMMIT_BURN, parsed_aid, parsed_sdp));
-        BOOST_CHECK(rescue::ParseCommitmentOutput(CTxOut{rescue::DEFAULT_COMMIT_BURN, mrc}, rescue::DEFAULT_COMMIT_BURN, parsed_aid, parsed_sdp));
+        uint256 parsed_aid, parsed_sdp, parsed_root;
+        BOOST_CHECK(!rescue::ParseCommitmentOutput(CTxOut{rescue::DEFAULT_COMMIT_BURN - 1, mrc}, rescue::DEFAULT_COMMIT_BURN, parsed_aid, parsed_sdp, parsed_root));
+        BOOST_CHECK(rescue::ParseCommitmentOutput(CTxOut{rescue::DEFAULT_COMMIT_BURN, mrc}, rescue::DEFAULT_COMMIT_BURN, parsed_aid, parsed_sdp, parsed_root));
         BOOST_CHECK(parsed_aid == aid);
         BOOST_CHECK(parsed_sdp == sdp);
+        BOOST_CHECK(parsed_root == tree->root);
 
         rescue::RescueClaim cl;
         cl.type = rescue::SECRET_KEY;
@@ -205,7 +206,7 @@ BOOST_AUTO_TEST_CASE(rescue_reference_vectors)
         const uint256 sdp = rescue::ComputeSdp(rescue::SECRET_BIP32_NODE, secret, tree->root);
         BOOST_CHECK_EQUAL(HexStr(aid), c["aid"].get_str());
         BOOST_CHECK_EQUAL(HexStr(sdp), c["sdp"].get_str());
-        BOOST_CHECK_EQUAL(HexStr(rescue::BuildCommitmentScript(aid, sdp)), c["mrc_script_hex"].get_str());
+        BOOST_CHECK_EQUAL(HexStr(rescue::BuildCommitmentScript(aid, sdp, tree->root)), c["mrc_script_hex"].get_str());
 
         rescue::RescueClaim cl;
         cl.type = rescue::SECRET_BIP32_NODE;
@@ -249,7 +250,7 @@ BOOST_AUTO_TEST_CASE(rescue_reference_vectors)
         const uint256 sdp = rescue::ComputeSdp(rescue::SECRET_BIP32_SEED, seed, tree->root);
         BOOST_CHECK_EQUAL(HexStr(aid), c["aid"].get_str());
         BOOST_CHECK_EQUAL(HexStr(sdp), c["sdp"].get_str());
-        BOOST_CHECK_EQUAL(HexStr(rescue::BuildCommitmentScript(aid, sdp)), c["mrc_script_hex"].get_str());
+        BOOST_CHECK_EQUAL(HexStr(rescue::BuildCommitmentScript(aid, sdp, tree->root)), c["mrc_script_hex"].get_str());
     }
 }
 
@@ -265,7 +266,9 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
 
     const uint256 aid = ParseRawHex256("aa" + std::string(62, '1'));
     const uint256 sdp_owner = ParseRawHex256("bb" + std::string(62, '2'));
+    const uint256 root_owner = ParseRawHex256("dd" + std::string(62, '4'));
     const uint256 sdp_attacker = ParseRawHex256("cc" + std::string(62, '3'));
+    const uint256 root_attacker = ParseRawHex256("ee" + std::string(62, '5'));
 
     auto make_bhash = [](int h) {
         HashWriter hw;
@@ -276,7 +279,7 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     // Pre-emptive commitment at height 100 while H_bg == 0 (first rescue block -> prev = uint256{}).
     {
         rescue::RescueBlockDelta d;
-        d.appended.push_back({aid, rescue::RescueCommitment{100, 1, 0, sdp_owner}});
+        d.appended.push_back({aid, rescue::RescueCommitment{100, 1, 0, sdp_owner, root_owner}});
         // Tip mismatch must fail closed without mutating DB (WO-026 P1-H3).
         BOOST_CHECK(!db.ApplyBlock(make_bhash(100), make_bhash(99), 100, d));
         BOOST_CHECK(!db.ReadAidState(aid).has_value());
@@ -290,12 +293,13 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     BOOST_CHECK(!rescue::CommitmentExpiryHeight(100, p_pre).has_value());
     BOOST_CHECK(!rescue::IsCommitmentExpired(100, 600000, p_pre));
 
-    // Later attacker commitment at height 500 does not displace owner's commitment at 100.
+    // Later attacker commitments at height 500 (including two in the same block) are both stored
+    // (H1: same-block commitments must all be retained so squatting at lower tx_pos cannot erase
+    // an owner's commitment at higher tx_pos), and do not displace owner's commitment at 100.
     {
         rescue::RescueBlockDelta d;
-        d.appended.push_back({aid, rescue::RescueCommitment{500, 0, 0, sdp_attacker}});
-        // Same-block duplicate commitment at height 500 is also deduplicated cleanly (WO-026 P1-H4).
-        d.appended.push_back({aid, rescue::RescueCommitment{500, 1, 0, sdp_attacker}});
+        d.appended.push_back({aid, rescue::RescueCommitment{500, 0, 0, sdp_attacker, root_attacker}});
+        d.appended.push_back({aid, rescue::RescueCommitment{500, 1, 0, sdp_attacker, root_attacker}});
         BOOST_REQUIRE(db.ApplyBlock(make_bhash(500), make_bhash(100), 500, d));
     }
 
@@ -304,17 +308,19 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     BOOST_CHECK_EQUAL(rescue::CommitmentExpiryHeight(100, p_bg).value(), 64000);
     st = db.ReadAidState(aid);
     BOOST_REQUIRE(st.has_value());
-    BOOST_CHECK_EQUAL(st->commitments.size(), 2U);
+    BOOST_CHECK_EQUAL(st->commitments.size(), 3U);
     size_t active_idx = 99;
     auto active = rescue::FindActiveCommitment(*st, 1000, p_bg, &active_idx);
     BOOST_REQUIRE(active.has_value());
     BOOST_CHECK_EQUAL(active_idx, 0U);
     BOOST_CHECK(active->sdp == sdp_owner);
+    BOOST_CHECK(active->root == root_owner);
     // O(log N) DB lookup matches FindActiveCommitment identically.
     const auto db_active = db.LookupActiveCommitment(aid, 1000, p_bg);
     BOOST_REQUIRE(db_active.found && !db_active.consumed_in_db && db_active.active.has_value());
     BOOST_CHECK_EQUAL(db_active.active_index, 0U);
     BOOST_CHECK(db_active.active->sdp == sdp_owner);
+    BOOST_CHECK(db_active.active->root == root_owner);
 
     // Simulate consuming index 0 at height 1200, plus a post-consumption commitment at 1300.
     {
@@ -324,7 +330,7 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     }
     {
         rescue::RescueBlockDelta d;
-        d.appended.push_back({aid, rescue::RescueCommitment{1300, 2, 1, sdp_attacker}});
+        d.appended.push_back({aid, rescue::RescueCommitment{1300, 2, 1, sdp_attacker, root_attacker}});
         BOOST_REQUIRE(db.ApplyBlock(make_bhash(1300), make_bhash(1200), 1300, d));
     }
 
@@ -332,7 +338,7 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     st = db.ReadAidState(aid);
     BOOST_REQUIRE(st.has_value());
     BOOST_CHECK(st->consumed);
-    BOOST_CHECK_EQUAL(st->commitments.size(), 2U);
+    BOOST_CHECK_EQUAL(st->commitments.size(), 3U);
     active = rescue::FindActiveCommitment(*st, 63999, p_bg);
     BOOST_REQUIRE(active.has_value());
     BOOST_CHECK(active->sdp == sdp_owner);
@@ -349,7 +355,7 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     for (int h = 1301; h <= 2100; ++h) {
         rescue::RescueBlockDelta d;
         if (h == 1800) {
-            d.appended.push_back({aid, rescue::RescueCommitment{h, 0, 0, sdp_attacker}});
+            d.appended.push_back({aid, rescue::RescueCommitment{h, 0, 0, sdp_attacker, root_attacker}});
         }
         BOOST_REQUIRE(db.ApplyBlock(make_bhash(h), make_bhash(h - 1), h, d));
     }
@@ -364,7 +370,7 @@ BOOST_AUTO_TEST_CASE(rescue_db_ordering_expiry_and_deep_reorg)
     st = db.ReadAidState(aid);
     BOOST_REQUIRE(st.has_value());
     BOOST_CHECK(!st->consumed);
-    BOOST_CHECK_EQUAL(st->commitments.size(), 2U);
+    BOOST_CHECK_EQUAL(st->commitments.size(), 3U);
 
     BOOST_REQUIRE(db.RevertBlock(make_bhash(500), make_bhash(100)));
     st = db.ReadAidState(aid);
@@ -422,20 +428,34 @@ BOOST_AUTO_TEST_CASE(rescue_break_glass_validation_rules)
     BOOST_CHECK(!rescue::VerifyKeySecretMatch(ToByteVector(pk0), p2pk0));   // exposed at rest
     BOOST_CHECK(!rescue::VerifyKeySecretMatch(ToByteVector(pk0), p2tr0));   // exposed at rest
 
+    // BIP49 nested SegWit P2SH-P2WPKH output for leaf0
+    const CScript bip49_redeem = CScript{} << OP_0 << ToByteVector(pk0.GetID());
+    const CScript p2sh_p2wpkh0 = CScript{} << OP_HASH160 << ToByteVector(CScriptID{bip49_redeem}) << OP_EQUAL;
+
     size_t steps = 0;
     const std::vector<uint32_t> path0{0U | rescue::BIP32_HARDENED_BIT, 0U, 0U};
     const std::vector<uint32_t> path_non_hardened{0U, 0U};
+    const std::vector<uint32_t> path_two_hardened{2U | rescue::BIP32_HARDENED_BIT, 0U | rescue::BIP32_HARDENED_BIT, 0U, 0U};
+    const std::vector<uint32_t> path_late_hardened{0U, 0U | rescue::BIP32_HARDENED_BIT};
     BOOST_CHECK(rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path0, p2pk0, steps));
     BOOST_CHECK(rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path0, p2pkh0, steps));
+    BOOST_CHECK(rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path0, p2sh_p2wpkh0, steps));
     BOOST_CHECK(rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path0, p2tr0, steps));
     BOOST_CHECK(!rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path0, p2sh_spk, steps));
     BOOST_CHECK(!rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path_non_hardened, p2pkh0, steps));
+    // H4: type 0x02 rejects multi-hardened paths and paths where index 0 is unhardened!
+    std::vector<unsigned char> purpose_secret(64);
+    std::memcpy(purpose_secret.data(), purpose.key.begin(), 32);
+    std::memcpy(purpose_secret.data() + 32, purpose.chaincode.data(), 32);
+    BOOST_CHECK(!rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, purpose_secret, path_two_hardened, p2pkh0, steps));
+    BOOST_CHECK(!rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path_late_hardened, p2pkh0, steps));
     // Derivation step cap guard
     size_t near_cap = rescue::MAX_BLOCK_RESCUE_DERIVATIONS - 1;
     BOOST_CHECK(!rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_NODE, node_secret, path0, p2pkh0, near_cap));
 
-    // Type 0x03 seed derivation match
-    const std::vector<uint32_t> full_path{
+    // H4: Type 0x03 seed derivation rejects hardened steps (blocking child-node AID bypass)
+    // and accepts strictly unhardened Electrum-style paths (master -> 0 -> 1).
+    const std::vector<uint32_t> hardened_seed_path{
         44U | rescue::BIP32_HARDENED_BIT,
         2U | rescue::BIP32_HARDENED_BIT,
         0U | rescue::BIP32_HARDENED_BIT,
@@ -443,7 +463,31 @@ BOOST_AUTO_TEST_CASE(rescue_break_glass_validation_rules)
         1U,
     };
     steps = 0;
-    BOOST_CHECK(rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_SEED, seed, full_path, p2wpkh1, steps));
+    BOOST_CHECK(!rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_SEED, seed, hardened_seed_path, p2wpkh1, steps));
+    CExtKey unhardened_branch, unhardened_leaf;
+    BOOST_REQUIRE(master.Derive(unhardened_branch, 0U));
+    BOOST_REQUIRE(unhardened_branch.Derive(unhardened_leaf, 1U));
+    const CScript unhardened_p2wpkh = CScript{} << OP_0 << ToByteVector(unhardened_leaf.key.GetPubKey().GetID());
+    steps = 0;
+    BOOST_CHECK(rescue::VerifyDerivationSecretMatch(rescue::SECRET_BIP32_SEED, seed, std::vector<uint32_t>{0U, 1U}, unhardened_p2wpkh, steps));
+    // DecodeRevealPayload also enforces H4 canonical path rules on wire bytes!
+    {
+        rescue::RescueClaim bad_02;
+        bad_02.type = rescue::SECRET_BIP32_NODE;
+        bad_02.secret = purpose_secret;
+        bad_02.input_indices = {0};
+        bad_02.paths = {path_two_hardened};
+        std::vector<rescue::RescueClaim> dec;
+        std::string derr;
+        BOOST_CHECK(!rescue::DecodeRevealPayload(rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&bad_02, 1}), dec, derr));
+
+        rescue::RescueClaim bad_03;
+        bad_03.type = rescue::SECRET_BIP32_SEED;
+        bad_03.secret = seed;
+        bad_03.input_indices = {0};
+        bad_03.paths = {hardened_seed_path};
+        BOOST_CHECK(!rescue::DecodeRevealPayload(rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&bad_03, 1}), dec, derr));
+    }
 
     // Rule B2 on coinbase
     std::string reason, dbg;
@@ -513,11 +557,18 @@ BOOST_AUTO_TEST_CASE(rescue_break_glass_validation_rules)
 
         const uint256 aid = rescue::ComputeAid(rescue::SECRET_BIP32_NODE, node_secret);
         const uint256 sdp = rescue::ComputeSdp(rescue::SECRET_BIP32_NODE, node_secret, tree->root);
-        const uint256 sdp_frontrun = rescue::ComputeSdp(rescue::SECRET_BIP32_NODE, node_secret, ParseRawHex256(std::string(64, 'f')));
+        const uint256 junk_root = ParseRawHex256(std::string(64, 'e'));
+        const uint256 junk_sdp = ParseRawHex256(std::string(64, 'd')); // squatter lacks X
+        const uint256 frontrun_root = ParseRawHex256(std::string(64, 'f'));
+        const uint256 sdp_frontrun = rescue::ComputeSdp(rescue::SECRET_BIP32_NODE, node_secret, frontrun_root);
+        // H1 anti-squatting: earlier-block AND same-block lower-tx_pos junk commitments for
+        // the copied AID are skipped cleanly so owner's authentic commitment at index 2 wins!
         db[aid] = rescue::RescueAidState{
             .commitments = {
-                rescue::RescueCommitment{300, 0, 0, sdp},          // owner earliest (mature at 1020)
-                rescue::RescueCommitment{301, 0, 0, sdp_frontrun}, // attacker later
+                rescue::RescueCommitment{299, 0, 0, junk_sdp, junk_root},       // earlier-block squatter
+                rescue::RescueCommitment{300, 0, 0, junk_sdp, junk_root},       // same-block lower-tx_pos squatter
+                rescue::RescueCommitment{300, 1, 0, sdp, tree->root},           // owner earliest authentic (mature at 1020)
+                rescue::RescueCommitment{301, 0, 0, sdp_frontrun, frontrun_root}, // later authentic commitment
             },
         };
 
@@ -580,7 +631,7 @@ BOOST_AUTO_TEST_CASE(rescue_break_glass_validation_rules)
         const uint256 aid = rescue::ComputeAid(rescue::SECRET_KEY, pk_bytes);
         const uint256 sdp = rescue::ComputeSdp(rescue::SECRET_KEY, pk_bytes, leaf);
         db[aid] = rescue::RescueAidState{
-            .commitments = {rescue::RescueCommitment{500, 0, 0, sdp}},
+            .commitments = {rescue::RescueCommitment{500, 0, 0, sdp, leaf}},
         };
         rescue::RescueClaim cl;
         cl.type = rescue::SECRET_KEY;
@@ -624,7 +675,8 @@ BOOST_AUTO_TEST_CASE(rescue_mrr_chunking_and_standardness_policy)
     for (int i = 0; i < 10; ++i) {
         const uint256 a = ParseRawHex256(strprintf("%064x", i + 1));
         const uint256 s = ParseRawHex256(strprintf("%064x", i + 101));
-        agg_tx.vout.emplace_back(rescue::DEFAULT_COMMIT_BURN, rescue::BuildCommitmentScript(a, s));
+        const uint256 r = ParseRawHex256(strprintf("%064x", i + 201));
+        agg_tx.vout.emplace_back(rescue::DEFAULT_COMMIT_BURN, rescue::BuildCommitmentScript(a, s, r));
     }
     agg_tx.vout.emplace_back(1 * COIN, MakeP2WPQHScript(0x22));
     BOOST_CHECK(!IsStandardTx(CTransaction{agg_tx}, MAX_OP_RETURN_RELAY, true, dust, reason));
@@ -655,10 +707,25 @@ BOOST_AUTO_TEST_CASE(rescue_mrr_chunking_and_standardness_policy)
     mrr_tx.vout.emplace_back(1 * COIN, MakeP2WPQHScript(0x33));
     mrr_tx.vout.emplace_back(0, valid_big_mrr);
     BOOST_CHECK(!IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason));
-    BOOST_CHECK_EQUAL(reason, "scriptpubkey");
+    BOOST_CHECK_EQUAL(reason, "rescue-reveal-inactive");
     BOOST_CHECK(!IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/false));
-    BOOST_CHECK_EQUAL(reason, "scriptpubkey");
+    BOOST_CHECK_EQUAL(reason, "rescue-reveal-inactive");
     BOOST_CHECK_MESSAGE(IsStandardTx(CTransaction{mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/true), reason);
+
+    // L1: Even a small (<= 256B) MRR reveal output is rejected by policy while break-glass is inactive
+    // so accidental early broadcast cannot leak secret X before H_bg.
+    rescue::RescueClaim small_claim;
+    small_claim.type = rescue::SECRET_KEY;
+    small_claim.secret.assign(33, 0x02);
+    small_claim.input_indices = {0};
+    CMutableTransaction small_mrr_tx;
+    small_mrr_tx.version = 2;
+    small_mrr_tx.vin.emplace_back(COutPoint{Txid::FromUint256(ParseRawHex256(std::string(64, '8'))), 0});
+    small_mrr_tx.vout.emplace_back(1 * COIN, MakeP2WPQHScript(0x34));
+    small_mrr_tx.vout.emplace_back(0, rescue::BuildRevealScript(rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&small_claim, 1})));
+    BOOST_CHECK(!IsStandardTx(CTransaction{small_mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/false));
+    BOOST_CHECK_EQUAL(reason, "rescue-reveal-inactive");
+    BOOST_CHECK_MESSAGE(IsStandardTx(CTransaction{small_mrr_tx}, MAX_OP_RETURN_RELAY, true, dust, reason, /*rescue_active=*/true, rescue::DEFAULT_COMMIT_BURN, /*breakglass_active=*/true), reason);
 
     // Unparseable "MRR\x01" + raw garbage (big_mrr) stays rejected even when breakglass_active=true.
     CMutableTransaction bogus_mrr_tx;

@@ -331,14 +331,16 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
         bg_view_mempool.emplace(&m_chainstate.CoinsTip(), mempool);
     }
     auto bg_lookup = [this, &bg_cp, &block_aid_cache](
-                         const uint256& aid, std::optional<uint32_t> override_idx) -> rescue::AidActiveLookupResult {
+                         const uint256& aid,
+                         std::optional<uint32_t> override_idx,
+                         const rescue::CommitmentAuthFn& is_authentic) -> rescue::AidActiveLookupResult {
         auto key = std::make_pair(aid, override_idx);
         if (auto it = block_aid_cache.find(key); it != block_aid_cache.end()) {
             return it->second;
         }
         node::RescueDB* rdb = m_chainstate.GetRescueDB();
         rescue::AidActiveLookupResult res = rdb
-            ? rdb->LookupActiveCommitment(aid, nHeight, bg_cp, override_idx)
+            ? rdb->LookupActiveCommitment(aid, nHeight, bg_cp, override_idx, is_authentic)
             : rescue::AidActiveLookupResult{};
         return block_aid_cache.emplace(std::move(key), std::move(res)).first->second;
     };

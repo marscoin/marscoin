@@ -178,12 +178,13 @@ uint256 ComputeSdp(uint8_t secret_type, Span<const unsigned char> secret, const 
     return hw.GetSHA256();
 }
 
-CScript BuildCommitmentScript(const uint256& aid, const uint256& sdp)
+CScript BuildCommitmentScript(const uint256& aid, const uint256& sdp, const uint256& root)
 {
     std::array<unsigned char, COMMIT_PAYLOAD_SIZE> payload;
     std::memcpy(payload.data(), COMMIT_MAGIC.data(), 4);
     std::memcpy(payload.data() + 4, aid.data(), 32);
     std::memcpy(payload.data() + 36, sdp.data(), 32);
+    std::memcpy(payload.data() + 68, root.data(), 32);
     CScript script;
     script.reserve(COMMIT_SCRIPT_SIZE);
     script.push_back(OP_RETURN);
@@ -195,16 +196,18 @@ bool IsCommitmentScript(const CScript& scriptPubKey)
 {
     return scriptPubKey.size() == COMMIT_SCRIPT_SIZE &&
            scriptPubKey[0] == OP_RETURN &&
-           scriptPubKey[1] == static_cast<unsigned char>(COMMIT_PAYLOAD_SIZE) &&
-           std::memcmp(scriptPubKey.data() + 2, COMMIT_MAGIC.data(), 4) == 0;
+           scriptPubKey[1] == OP_PUSHDATA1 &&
+           scriptPubKey[2] == static_cast<unsigned char>(COMMIT_PAYLOAD_SIZE) &&
+           std::memcmp(scriptPubKey.data() + 3, COMMIT_MAGIC.data(), 4) == 0;
 }
 
-bool ParseCommitmentOutput(const CTxOut& txout, CAmount min_burn, uint256& aid_out, uint256& sdp_out)
+bool ParseCommitmentOutput(const CTxOut& txout, CAmount min_burn, uint256& aid_out, uint256& sdp_out, uint256& root_out)
 {
     if (txout.nValue < min_burn) return false;
     if (!IsCommitmentScript(txout.scriptPubKey)) return false;
-    std::memcpy(aid_out.data(), txout.scriptPubKey.data() + 6, 32);
-    std::memcpy(sdp_out.data(), txout.scriptPubKey.data() + 38, 32);
+    std::memcpy(aid_out.data(), txout.scriptPubKey.data() + 7, 32);
+    std::memcpy(sdp_out.data(), txout.scriptPubKey.data() + 39, 32);
+    std::memcpy(root_out.data(), txout.scriptPubKey.data() + 71, 32);
     return true;
 }
 
@@ -388,17 +391,29 @@ bool DecodeRevealPayload(Span<const unsigned char> payload, std::vector<RescueCl
                         return fail("invalid MRR BIP32 path length");
                     }
                     claim.paths[k].resize(path_len);
-                    bool has_hardened = false;
                     for (uint64_t s = 0; s < path_len; ++s) {
                         uint32_t step{0};
                         sr >> step;
                         claim.paths[k][s] = step;
-                        if ((step & BIP32_HARDENED_BIT) != 0) {
-                            has_hardened = true;
-                        }
                     }
-                    if (claim.type == SECRET_BIP32_NODE && !has_hardened) {
-                        return fail("type 0x02 path requires at least one hardened step");
+                    // H4 canonical unique derivation secret rule:
+                    // - type 0x02 (BIP32 node): strictly ONE hardened step, at index 0; remaining steps unhardened.
+                    // - type 0x03 (BIP32 seed): ZERO hardened steps (all unhardened).
+                    if (claim.type == SECRET_BIP32_NODE) {
+                        if ((claim.paths[k][0] & BIP32_HARDENED_BIT) == 0) {
+                            return fail("type 0x02 path must begin with a hardened step");
+                        }
+                        for (uint64_t s = 1; s < path_len; ++s) {
+                            if ((claim.paths[k][s] & BIP32_HARDENED_BIT) != 0) {
+                                return fail("type 0x02 path must have exactly one hardened step at index 0");
+                            }
+                        }
+                    } else {
+                        for (uint64_t s = 0; s < path_len; ++s) {
+                            if ((claim.paths[k][s] & BIP32_HARDENED_BIT) != 0) {
+                                return fail("type 0x03 seed path must contain only unhardened steps");
+                            }
+                        }
                     }
                 }
             }
@@ -436,7 +451,8 @@ std::optional<RescueCommitment> FindActiveCommitment(
     const RescueAidState& state,
     int at_height,
     const Consensus::Params& params,
-    size_t* index_out)
+    size_t* index_out,
+    const CommitmentAuthFn& is_authentic)
 {
     if (state.consumed) {
         if (state.consumed_index >= state.commitments.size()) {
@@ -450,10 +466,14 @@ std::optional<RescueCommitment> FindActiveCommitment(
         return c;
     }
     for (size_t i = 0; i < state.commitments.size(); ++i) {
-        if (!IsCommitmentExpired(state.commitments[i].height, at_height, params)) {
-            if (index_out) *index_out = i;
-            return state.commitments[i];
+        if (IsCommitmentExpired(state.commitments[i].height, at_height, params)) {
+            continue;
         }
+        if (is_authentic && !is_authentic(state.commitments[i])) {
+            continue;
+        }
+        if (index_out) *index_out = i;
+        return state.commitments[i];
     }
     return std::nullopt;
 }
@@ -585,19 +605,20 @@ bool VerifyDerivationSecretMatch(
     ChainCodeCleaner cur_cc_guard{cur_cc};
     if (secret_type == SECRET_BIP32_NODE) {
         if (secret.size() != BIP32_NODE_SECRET_SIZE) return false;
-        bool has_hardened = false;
-        for (uint32_t step : path) {
-            if ((step & BIP32_HARDENED_BIT) != 0) {
-                has_hardened = true;
-                break;
-            }
+        // H4 canonical uniqueness: exactly one hardened step at path[0]; all subsequent steps unhardened.
+        if ((path[0] & BIP32_HARDENED_BIT) == 0) return false;
+        for (size_t s = 1; s < path.size(); ++s) {
+            if ((path[s] & BIP32_HARDENED_BIT) != 0) return false;
         }
-        if (!has_hardened) return false;
         cur_key.Set(secret.begin(), secret.begin() + 32, /*fCompressedIn=*/true);
         if (!cur_key.IsValid()) return false;
         std::memcpy(cur_cc.data(), secret.data() + 32, 32);
     } else if (secret_type == SECRET_BIP32_SEED) {
         if (secret.size() < MIN_SEED_SIZE || secret.size() > MAX_SEED_SIZE) return false;
+        // H4 canonical uniqueness: type 0x03 seed paths have zero hardened steps.
+        for (uint32_t step : path) {
+            if ((step & BIP32_HARDENED_BIT) != 0) return false;
+        }
         if (derivation_steps_used + 1 > max_derivation_steps) return false;
         ++derivation_steps_used;
         CExtKey master;
@@ -640,6 +661,14 @@ bool VerifyDerivationSecretMatch(
         return solutions.size() == 1 && solutions[0].size() == 20 &&
                std::memcmp(solutions[0].data(), id.data(), 20) == 0;
     }
+    if (kind == TxoutType::SCRIPTHASH) {
+        // BIP49 nested SegWit: P2SH(OP_0 <Hash160(compressed_pk)>).
+        const CKeyID id = derived_pk.GetID();
+        const CScript redeem = CScript{} << OP_0 << std::vector<unsigned char>(id.begin(), id.end());
+        const CScriptID sid{redeem};
+        return solutions.size() == 1 && solutions[0].size() == 20 &&
+               std::memcmp(solutions[0].data(), sid.data(), 20) == 0;
+    }
     if (kind == TxoutType::WITNESS_V1_TAPROOT) {
         // BIP86 key-path output key (no script tree).
         const XOnlyPubKey internal_key{derived_pk};
@@ -660,7 +689,8 @@ bool ValidateBreakGlassTx(
     std::map<uint256, uint32_t>* newly_consumed,
     size_t& derivation_steps_used,
     std::string& reject_reason,
-    std::string& debug_message)
+    std::string& debug_message,
+    bool skip_secret_verification)
 {
     if (!params.IsBreakGlassActive(spend_height)) {
         return true;
@@ -771,7 +801,10 @@ bool ValidateBreakGlassTx(
 
         auto cache_it = aid_cache.find(aid);
         if (cache_it == aid_cache.end()) {
-            cache_it = aid_cache.emplace(aid, lookup_active(aid, override_consumed)).first;
+            const CommitmentAuthFn is_authentic = [&claim](const RescueCommitment& c) {
+                return c.sdp == ComputeSdp(claim.type, claim.secret, c.root);
+            };
+            cache_it = aid_cache.emplace(aid, lookup_active(aid, override_consumed, is_authentic)).first;
         }
         const AidActiveLookupResult& res = cache_it->second;
         if (!res.found) {
@@ -780,8 +813,13 @@ bool ValidateBreakGlassTx(
             return false;
         }
         if (!res.active) {
-            reject_reason = "bad-txns-rescue-commitment-expired";
-            debug_message = "rescue commitment expired or AID permanently closed";
+            if (!res.consumed_in_db && !already_consumed_in_block && res.has_unexpired) {
+                reject_reason = "bad-txns-rescue-sdp-mismatch";
+                debug_message = "no authentic unexpired rescue commitment matches secret X";
+            } else {
+                reject_reason = "bad-txns-rescue-commitment-expired";
+                debug_message = "rescue commitment expired or AID permanently closed";
+            }
             return false;
         }
 
@@ -793,9 +831,9 @@ bool ValidateBreakGlassTx(
 
         const uint256 root = ComputeMerkleRootFromProof(leaf, claim.merkle_proof);
         const uint256 expected_sdp = ComputeSdp(claim.type, claim.secret, root);
-        if (expected_sdp != res.active->sdp) {
+        if (root != res.active->root || expected_sdp != res.active->sdp) {
             reject_reason = "bad-txns-rescue-sdp-mismatch";
-            debug_message = "reveal digest/Merkle proof does not match active commitment SDP";
+            debug_message = "reveal digest/Merkle proof does not match active commitment SDP/root";
             return false;
         }
 
@@ -817,18 +855,20 @@ bool ValidateBreakGlassTx(
                 debug_message = "legacy input covered by more than one rescue claim";
                 return false;
             }
-            const CScript& prev_spk = get_prevout(in_idx).scriptPubKey;
-            bool matched = false;
-            if (claim.type == SECRET_KEY) {
-                matched = key_hash_cache.Match(prev_spk);
-            } else {
-                matched = VerifyDerivationSecretMatch(
-                    claim.type, claim.secret, claim.paths[k], prev_spk, derivation_steps_used);
-            }
-            if (!matched) {
-                reject_reason = "bad-txns-rescue-secret-mismatch";
-                debug_message = "rescue secret does not match spent output (or derivation cap exceeded)";
-                return false;
+            if (!skip_secret_verification) {
+                const CScript& prev_spk = get_prevout(in_idx).scriptPubKey;
+                bool matched = false;
+                if (claim.type == SECRET_KEY) {
+                    matched = key_hash_cache.Match(prev_spk);
+                } else {
+                    matched = VerifyDerivationSecretMatch(
+                        claim.type, claim.secret, claim.paths[k], prev_spk, derivation_steps_used);
+                }
+                if (!matched) {
+                    reject_reason = "bad-txns-rescue-secret-mismatch";
+                    debug_message = "rescue secret does not match spent output (or derivation cap exceeded)";
+                    return false;
+                }
             }
             covered[in_idx] = true;
         }
@@ -863,9 +903,12 @@ bool ValidateBreakGlassTx(
     std::map<uint256, uint32_t>* newly_consumed,
     size_t& derivation_steps_used,
     std::string& reject_reason,
-    std::string& debug_message)
+    std::string& debug_message,
+    bool skip_secret_verification)
 {
-    auto adapter = [&](const uint256& aid, std::optional<uint32_t> override_consumed) -> AidActiveLookupResult {
+    auto adapter = [&](const uint256& aid,
+                       std::optional<uint32_t> override_consumed,
+                       const CommitmentAuthFn& is_authentic) -> AidActiveLookupResult {
         AidActiveLookupResult out;
         auto st_opt = lookup_aid(aid);
         if (!st_opt) return out;
@@ -876,13 +919,20 @@ bool ValidateBreakGlassTx(
             st_opt->consumed_index = *override_consumed;
             st_opt->consumed_height = spend_height;
         }
+        for (const auto& c : st_opt->commitments) {
+            if (!IsCommitmentExpired(c.height, spend_height, params)) {
+                out.has_unexpired = true;
+                break;
+            }
+        }
         size_t idx = 0;
-        out.active = FindActiveCommitment(*st_opt, spend_height, params, &idx);
+        out.active = FindActiveCommitment(*st_opt, spend_height, params, &idx, is_authentic);
         out.active_index = static_cast<uint32_t>(idx);
         return out;
     };
     return ValidateBreakGlassTx(tx, get_prevout, spend_height, params, adapter,
-                                newly_consumed, derivation_steps_used, reject_reason, debug_message);
+                                newly_consumed, derivation_steps_used, reject_reason, debug_message,
+                                skip_secret_verification);
 }
 
 void CollectBlockCommitments(
@@ -894,8 +944,8 @@ void CollectBlockCommitments(
     for (size_t tx_pos = 0; tx_pos < vtx.size(); ++tx_pos) {
         const auto& tx = vtx[tx_pos];
         for (size_t vout_pos = 0; vout_pos < tx->vout.size(); ++vout_pos) {
-            uint256 aid, sdp;
-            if (ParseCommitmentOutput(tx->vout[vout_pos], min_burn, aid, sdp)) {
+            uint256 aid, sdp, root;
+            if (ParseCommitmentOutput(tx->vout[vout_pos], min_burn, aid, sdp, root)) {
                 delta.appended.push_back(RescueBlockDelta::AppendedCommitment{
                     .aid = aid,
                     .commitment = RescueCommitment{
@@ -903,6 +953,7 @@ void CollectBlockCommitments(
                         .tx_pos = static_cast<uint32_t>(tx_pos),
                         .vout_pos = static_cast<uint32_t>(vout_pos),
                         .sdp = sdp,
+                        .root = root,
                     },
                 });
             }

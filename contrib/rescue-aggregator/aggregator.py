@@ -40,22 +40,25 @@ COMMIT_BURN_SATS = 1_000_000  # 0.01 MARS
 COIN = 100_000_000
 
 
-def build_mrc_script_hex(aid_hex: str, sdp_hex: str) -> str:
-    payload = COMMIT_MAGIC + bytes.fromhex(aid_hex) + bytes.fromhex(sdp_hex)
-    assert len(payload) == 68
-    return (b"\x6a\x44" + payload).hex()
+def build_mrc_script_hex(aid_hex: str, sdp_hex: str, root_hex: str) -> str:
+    payload = COMMIT_MAGIC + bytes.fromhex(aid_hex) + bytes.fromhex(sdp_hex) + bytes.fromhex(root_hex)
+    assert len(payload) == 100
+    return (b"\x6a\x4c\x64" + payload).hex()
 
 
-def validate_pair(obj: object) -> tuple[str, str]:
+def validate_triple(obj: object) -> tuple[str, str, str]:
     if not isinstance(obj, dict):
         raise ValueError("JSON body must be an object")
     aid = obj.get("aid", "")
     sdp = obj.get("sdp", "")
+    root = obj.get("root", "")
     if not isinstance(aid, str) or not HEX64_RE.match(aid):
         raise ValueError("aid must be a 64-character hex string")
     if not isinstance(sdp, str) or not HEX64_RE.match(sdp):
         raise ValueError("sdp must be a 64-character hex string")
-    return aid.lower(), sdp.lower()
+    if not isinstance(root, str) or not HEX64_RE.match(root):
+        raise ValueError("root must be a 64-character hex string")
+    return aid.lower(), sdp.lower(), root.lower()
 
 
 class RPCClient:
@@ -100,9 +103,9 @@ class RateLimiter:
             return True
 
 
-def build_raw_batch_tx(rpc: RPCClient, pairs: list[tuple[str, str]], burn_sats: int, fee_sats: int) -> str:
+def build_raw_batch_tx(rpc: RPCClient, triples: list[tuple[str, str, str]], burn_sats: int, fee_sats: int) -> str:
     """Build, sign, and broadcast a single P2WPQH-funded tx carrying N canonical MRC outputs."""
-    total_burn = burn_sats * len(pairs)
+    total_burn = burn_sats * len(triples)
     unspent = rpc.call("listunspent", 1)
     # Only spend native P2WPQH outputs (witness v2) so this works both before and after H_bg.
     pq_utxos = [
@@ -132,8 +135,8 @@ def build_raw_batch_tx(rpc: RPCClient, pairs: list[tuple[str, str]], burn_sats: 
         return b"\xfe" + n.to_bytes(4, "little")
 
     outputs: list[tuple[int, bytes]] = [
-        (burn_sats, bytes.fromhex(build_mrc_script_hex(aid, sdp)))
-        for aid, sdp in pairs
+        (burn_sats, bytes.fromhex(build_mrc_script_hex(aid, sdp, root)))
+        for aid, sdp, root in triples
     ]
     if change_sats >= 546:
         change_addr = rpc.call("getnewpqaddress", "aggregator-change")["address"]
@@ -169,18 +172,18 @@ class AggregatorState:
         self.fee_sats = fee_sats
         self.dry_run = dry_run
         self.lock = threading.Lock()
-        self.queue: list[tuple[str, str]] = []
-        self.seen: set[tuple[str, str]] = set()
+        self.queue: list[tuple[str, str, str]] = []
+        self.seen: set[tuple[str, str, str]] = set()
         self.batches_sent = 0
         self.last_txid: str | None = None
 
-    def enqueue(self, aid: str, sdp: str) -> dict:
+    def enqueue(self, aid: str, sdp: str, root: str) -> dict:
         with self.lock:
-            pair = (aid, sdp)
-            duplicate = pair in self.seen
+            triple = (aid, sdp, root)
+            duplicate = triple in self.seen
             if not duplicate:
-                self.seen.add(pair)
-                self.queue.append(pair)
+                self.seen.add(triple)
+                self.queue.append(triple)
             should_flush = len(self.queue) >= self.max_batch
             pending = len(self.queue)
         txid = None
@@ -188,7 +191,7 @@ class AggregatorState:
             flushed = self.flush()
             txid = flushed.get("txid")
             pending = flushed.get("pending", 0)
-        return {"queued": not duplicate, "duplicate": duplicate, "aid": aid, "sdp": sdp, "pending": pending, "txid": txid}
+        return {"queued": not duplicate, "duplicate": duplicate, "aid": aid, "sdp": sdp, "root": root, "pending": pending, "txid": txid}
 
     def flush(self) -> dict:
         with self.lock:
@@ -262,8 +265,8 @@ def make_handler(state: AggregatorState, limiter: RateLimiter):
                 return
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                aid, sdp = validate_pair(body)
-                result = state.enqueue(aid, sdp)
+                aid, sdp, root = validate_triple(body)
+                result = state.enqueue(aid, sdp, root)
                 self._send(200, result)
             except ValueError as exc:
                 self._send(400, {"error": str(exc)})

@@ -42,11 +42,14 @@ public:
         uint32_t* total_commitments_out = nullptr) const;
 
     //! O(log N) lookup of the active commitment for an AID at at_height (O(1) if consumed).
+    //! When is_authentic is provided, skips junk commitments whose SDP does not match
+    //! ComputeSdp(type, X, root), neutralizing blind AID squatting (H1).
     rescue::AidActiveLookupResult LookupActiveCommitment(
         const uint256& aid,
         int at_height,
         const Consensus::Params& params,
-        std::optional<uint32_t> override_consumed_index = std::nullopt) const;
+        std::optional<uint32_t> override_consumed_index = std::nullopt,
+        const rescue::CommitmentAuthFn& is_authentic = nullptr) const;
 
     //! Read per-block undo record (present for every applied rescue block).
     std::optional<rescue::RescueBlockUndo> ReadBlockUndo(const uint256& block_hash) const;

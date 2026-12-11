@@ -165,10 +165,12 @@ class ManagedNode:
             self.proc = None
 
 
-def build_mrc_v1_script(aid: bytes, sdp: bytes) -> CScript:
-    assert len(aid) == 32 and len(sdp) == 32
-    payload = MRC_V1_MAGIC + aid + sdp
-    # Canonical OP_RETURN + OP_PUSHBYTES_68 + payload (70 bytes total)
+def build_mrc_v1_script(aid: bytes, sdp: bytes, root: bytes | None = None) -> CScript:
+    if root is None:
+        root = hashlib.sha256(b"wo024-root:" + aid).digest()
+    assert len(aid) == 32 and len(sdp) == 32 and len(root) == 32
+    payload = MRC_V1_MAGIC + aid + sdp + root
+    # Canonical OP_RETURN + OP_PUSHDATA1 + 0x64 + payload (103 bytes total)
     return CScript([OP_RETURN, payload])
 
 

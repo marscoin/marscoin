@@ -1522,6 +1522,7 @@ static RPCHelpMan getrescuecommitment()
                     {RPCResult::Type::NUM, "tx_pos", "transaction index within the block"},
                     {RPCResult::Type::NUM, "vout_pos", "output index within the transaction"},
                     {RPCResult::Type::STR_HEX, "sdp", "32-byte SDP in raw wire-order hex"},
+                    {RPCResult::Type::STR_HEX, "root", "32-byte reveal-set Merkle root R in raw wire-order hex"},
                     {RPCResult::Type::NUM, "maturity_height", "first height where reveal delay D is satisfied (height + D)"},
                     {RPCResult::Type::BOOL, "mature", "true if next block height >= maturity_height"},
                     {RPCResult::Type::NUM, "expiry_height", /*optional=*/true, "height at which this commitment expires (omitted while H_bg == 0)"},
@@ -1532,6 +1533,7 @@ static RPCHelpMan getrescuecommitment()
                         {RPCResult::Type::NUM, "tx_pos", "transaction index"},
                         {RPCResult::Type::NUM, "vout_pos", "output index"},
                         {RPCResult::Type::STR_HEX, "sdp", "32-byte SDP in raw wire-order hex"},
+                        {RPCResult::Type::STR_HEX, "root", "32-byte reveal-set Merkle root R in raw wire-order hex"},
                         {RPCResult::Type::NUM, "maturity_height", "height + D"},
                         {RPCResult::Type::NUM, "expiry_height", /*optional=*/true, "expiry height (omitted while H_bg == 0)"},
                         {RPCResult::Type::BOOL, "expired", "true if expired at next block height"},
@@ -1600,6 +1602,7 @@ static RPCHelpMan getrescuecommitment()
                 aobj.pushKV("tx_pos", static_cast<int64_t>(active->tx_pos));
                 aobj.pushKV("vout_pos", static_cast<int64_t>(active->vout_pos));
                 aobj.pushKV("sdp", HexStr(active->sdp));
+                aobj.pushKV("root", HexStr(active->root));
                 aobj.pushKV("maturity_height", maturity);
                 aobj.pushKV("mature", next_height >= maturity);
                 if (const auto exp = rescue::CommitmentExpiryHeight(active->height, cp)) {
@@ -1614,6 +1617,7 @@ static RPCHelpMan getrescuecommitment()
                 cobj.pushKV("tx_pos", static_cast<int64_t>(c.tx_pos));
                 cobj.pushKV("vout_pos", static_cast<int64_t>(c.vout_pos));
                 cobj.pushKV("sdp", HexStr(c.sdp));
+                cobj.pushKV("root", HexStr(c.root));
                 cobj.pushKV("maturity_height", int64_t{c.height} + cp.nRescueRevealDelay);
                 const auto exp = rescue::CommitmentExpiryHeight(c.height, cp);
                 if (exp) {

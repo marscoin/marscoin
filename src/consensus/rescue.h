@@ -30,8 +30,9 @@ inline constexpr std::array<unsigned char, 4> COMMIT_MAGIC{{'M', 'R', 'C', 0x01}
 inline constexpr std::array<unsigned char, 4> REVEAL_MAGIC{{'M', 'R', 'R', 0x01}};
 
 //! Exact byte sizes of an MRC v1 commitment payload and scriptPubKey.
-inline constexpr size_t COMMIT_PAYLOAD_SIZE{4 + 32 + 32}; // 68 bytes
-inline constexpr size_t COMMIT_SCRIPT_SIZE{1 + 1 + COMMIT_PAYLOAD_SIZE}; // 70 bytes (OP_RETURN + push68)
+//! Wire payload: "MRC\x01" (4) || AID (32) || SDP (32) || R (32) = 100 bytes (H1 anti-squatting).
+inline constexpr size_t COMMIT_PAYLOAD_SIZE{4 + 32 + 32 + 32}; // 100 bytes
+inline constexpr size_t COMMIT_SCRIPT_SIZE{1 + 2 + COMMIT_PAYLOAD_SIZE}; // 103 bytes (OP_RETURN + OP_PUSHDATA1 + len100)
 
 //! Locked mainnet rescue parameters (D-08, doc/quantum-emergency-rescue-v1.md).
 inline constexpr int DEFAULT_REVEAL_DELAY{720};          // D: ~24.6 hours at 123s/block
@@ -63,10 +64,11 @@ struct RescueCommitment {
     uint32_t tx_pos{0};
     uint32_t vout_pos{0};
     uint256 sdp;
+    uint256 root;
 
     SERIALIZE_METHODS(RescueCommitment, obj)
     {
-        READWRITE(obj.height, obj.tx_pos, obj.vout_pos, obj.sdp);
+        READWRITE(obj.height, obj.tx_pos, obj.vout_pos, obj.sdp, obj.root);
     }
 
     bool operator==(const RescueCommitment& other) const = default;
@@ -158,14 +160,14 @@ uint256 ComputeAid(uint8_t secret_type, Span<const unsigned char> secret);
 //! Compute SDP = TaggedHash("Marscoin/Rescue/sdp", type || secret || root).
 uint256 ComputeSdp(uint8_t secret_type, Span<const unsigned char> secret, const uint256& root);
 
-//! Build canonical 70-byte OP_RETURN <"MRC\x01" || AID || SDP>.
-CScript BuildCommitmentScript(const uint256& aid, const uint256& sdp);
+//! Build canonical 103-byte OP_RETURN <"MRC\x01" || AID || SDP || R>.
+CScript BuildCommitmentScript(const uint256& aid, const uint256& sdp, const uint256& root);
 
-//! True iff scriptPubKey is an exact canonical 70-byte MRC v1 output script.
+//! True iff scriptPubKey is an exact canonical 103-byte MRC v1 output script.
 bool IsCommitmentScript(const CScript& scriptPubKey);
 
 //! Parse a valid MRC v1 commitment output (requires txout.nValue >= min_burn).
-bool ParseCommitmentOutput(const CTxOut& txout, CAmount min_burn, uint256& aid_out, uint256& sdp_out);
+bool ParseCommitmentOutput(const CTxOut& txout, CAmount min_burn, uint256& aid_out, uint256& sdp_out, uint256& root_out);
 
 //! True iff scriptPubKey is an OP_RETURN carrying minimal <=520B pushes starting with "MRR\x01".
 bool IsRevealScript(const CScript& scriptPubKey);
@@ -188,13 +190,19 @@ std::optional<int> CommitmentExpiryHeight(int commit_height, const Consensus::Pa
 //! True iff a commitment created at commit_height has expired at at_height.
 bool IsCommitmentExpired(int commit_height, int at_height, const Consensus::Params& params);
 
+//! Predicate verifying whether a candidate commitment is authentic for the revealed secret X
+//! (i.e., c.sdp == ComputeSdp(type, X, c.root)), neutralizing blind AID squatting (H1).
+using CommitmentAuthFn = std::function<bool(const RescueCommitment&)>;
+
 //! Return the active commitment for an AID at at_height (spec section 3.4), or std::nullopt.
+//! When is_authentic is provided, returns the earliest unexpired commitment satisfying is_authentic.
 //! If index_out is non-null and a commitment is returned, writes its index in state.commitments.
 std::optional<RescueCommitment> FindActiveCommitment(
     const RescueAidState& state,
     int at_height,
     const Consensus::Params& params,
-    size_t* index_out = nullptr);
+    size_t* index_out = nullptr,
+    const CommitmentAuthFn& is_authentic = nullptr);
 
 //! True iff prev_spk is a legacy script restricted by break-glass rule B1
 //! (P2PK, P2PKH, bare multisig, P2SH, P2WPKH, P2WSH, P2TR).
@@ -227,6 +235,7 @@ bool VerifyDerivationSecretMatch(
 struct AidActiveLookupResult {
     bool found{false};
     bool consumed_in_db{false};
+    bool has_unexpired{false};
     std::optional<RescueCommitment> active;
     uint32_t active_index{0};
 };
@@ -234,11 +243,14 @@ struct AidActiveLookupResult {
 using AidLookupFn = std::function<std::optional<RescueAidState>(const uint256& aid)>;
 using ActiveAidLookupFn = std::function<AidActiveLookupResult(
     const uint256& aid,
-    std::optional<uint32_t> override_consumed_index)>;
+    std::optional<uint32_t> override_consumed_index,
+    const CommitmentAuthFn& is_authentic)>;
 using PrevoutLookupFn = std::function<const CTxOut&(size_t input_index)>;
 
 //! Validate break-glass rules B1 and B2 (and any MRR v1 reveal claims) for a non-coinbase
 //! transaction at spend_height using O(log N) active-commitment lookups.
+//! skip_secret_verification may ONLY be set true by post-connect mempool eviction sweeps on
+//! transactions whose secrets were already verified on mempool admission (M6).
 bool ValidateBreakGlassTx(
     const CTransaction& tx,
     const PrevoutLookupFn& get_prevout,
@@ -248,7 +260,8 @@ bool ValidateBreakGlassTx(
     std::map<uint256, uint32_t>* newly_consumed,
     size_t& derivation_steps_used,
     std::string& reject_reason,
-    std::string& debug_message);
+    std::string& debug_message,
+    bool skip_secret_verification = false);
 
 //! Convenience overload using full AidLookupFn (used by unit tests).
 bool ValidateBreakGlassTx(
@@ -260,7 +273,8 @@ bool ValidateBreakGlassTx(
     std::map<uint256, uint32_t>* newly_consumed,
     size_t& derivation_steps_used,
     std::string& reject_reason,
-    std::string& debug_message);
+    std::string& debug_message,
+    bool skip_secret_verification = false);
 
 //! Collect all valid MRC v1 commitment outputs from a block at height >= nRescueHeight.
 void CollectBlockCommitments(

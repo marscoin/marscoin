@@ -81,7 +81,8 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
     const uint256& aid,
     int at_height,
     const Consensus::Params& params,
-    std::optional<uint32_t> override_consumed_index) const
+    std::optional<uint32_t> override_consumed_index,
+    const rescue::CommitmentAuthFn& is_authentic) const
 {
     rescue::AidActiveLookupResult res;
     RescueAidMeta meta;
@@ -101,6 +102,7 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
             return res;
         }
         if (!rescue::IsCommitmentExpired(c.height, at_height, params)) {
+            res.has_unexpired = true;
             res.active = std::move(c);
             res.active_index = idx;
         }
@@ -111,9 +113,10 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
         return res;
     }
 
-    // Commitments for an AID have strictly increasing height, so
-    // !IsCommitmentExpired(c.height, at_height, params) is monotone (false..true).
-    // Binary search finds the earliest unexpired commitment in O(log count) reads.
+    // Commitments for an AID are ordered by non-decreasing (height, tx_pos, vout_pos),
+    // so !IsCommitmentExpired(c.height, at_height, params) is monotone (false..true).
+    // Binary search finds the earliest unexpired commitment in O(log count) reads;
+    // when is_authentic is provided (H1), scan forward to skip unauthentic junk commitments.
     uint32_t lo = 0;
     uint32_t hi = meta.count;
     while (lo < hi) {
@@ -128,12 +131,19 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
             hi = mid;
         }
     }
-    if (lo < meta.count) {
+    for (uint32_t i = lo; i < meta.count; ++i) {
         rescue::RescueCommitment c;
-        if (m_db->Read(MakeCommitKey(aid, lo), c) &&
-            !rescue::IsCommitmentExpired(c.height, at_height, params)) {
+        if (!m_db->Read(MakeCommitKey(aid, i), c)) {
+            return res;
+        }
+        if (rescue::IsCommitmentExpired(c.height, at_height, params)) {
+            continue;
+        }
+        res.has_unexpired = true;
+        if (!is_authentic || is_authentic(c)) {
             res.active = std::move(c);
-            res.active_index = lo;
+            res.active_index = i;
+            break;
         }
     }
     return res;
@@ -231,12 +241,9 @@ bool RescueDB::ApplyBlock(
         if (meta.consumed) {
             continue;
         }
-        // Multiple commitments for the same AID at the identical height share the
-        // exact same maturity and expiry, so only the earliest (tx_pos, vout_pos)
-        // can ever be active; skipping duplicates enforces strict height ordering.
-        if (meta.count > 0 && meta.last_height >= entry.commitment.height) {
-            continue;
-        }
+        // Keep ALL same-block commitments in exact (height, tx_pos, vout_pos) order
+        // so an attacker cannot squat an AID with a junk SDP at lower tx_pos in the
+        // same block (H1); heights remain monotonically non-decreasing for binary search.
         const uint32_t idx = meta.count;
         meta.count += 1;
         meta.last_height = entry.commitment.height;
