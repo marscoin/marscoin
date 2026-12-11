@@ -885,6 +885,12 @@ public:
         }
         return RescueAidStatus::NONE;
     }
+    bool hasRescueCommitmentTriple(const uint256& aid, const uint256& sdp, const uint256& root) override
+    {
+        LOCK(::cs_main);
+        const node::RescueDB* rdb = chainman().ActiveChainstate().GetRescueDB();
+        return rdb ? rdb->HasCommitmentTriple(aid, sdp, root) : false;
+    }
 
     NodeContext* context() override { return &m_node; }
     ArgsManager& args() { return *Assert(m_node.args); }

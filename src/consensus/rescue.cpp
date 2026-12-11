@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace rescue {
 
@@ -169,13 +170,29 @@ uint256 ComputeAid(uint8_t secret_type, Span<const unsigned char> secret)
     return hw.GetSHA256();
 }
 
-uint256 ComputeSdp(uint8_t secret_type, Span<const unsigned char> secret, const uint256& root)
+SdpHasher::SdpHasher(uint8_t secret_type, Span<const unsigned char> secret)
+    : m_prefix{HASHER_RESCUE_SDP}
 {
-    HashWriter hw{HASHER_RESCUE_SDP};
-    hw << secret_type;
-    hw.write(MakeByteSpan(secret));
+    m_prefix << secret_type;
+    m_prefix.write(MakeByteSpan(secret));
+}
+
+SdpHasher::~SdpHasher()
+{
+    static_assert(std::is_trivially_copyable_v<HashWriter>);
+    memory_cleanse(&m_prefix, sizeof(m_prefix));
+}
+
+uint256 SdpHasher::Finalize(const uint256& root) const
+{
+    HashWriter hw{m_prefix};
     hw << root;
     return hw.GetSHA256();
+}
+
+uint256 ComputeSdp(uint8_t secret_type, Span<const unsigned char> secret, const uint256& root)
+{
+    return SdpHasher{secret_type, secret}.Finalize(root);
 }
 
 CScript BuildCommitmentScript(const uint256& aid, const uint256& sdp, const uint256& root)
@@ -799,10 +816,11 @@ bool ValidateBreakGlassTx(
             }
         }
 
+        SdpHasher sdp_hasher{claim.type, claim.secret};
         auto cache_it = aid_cache.find(aid);
         if (cache_it == aid_cache.end()) {
-            const CommitmentAuthFn is_authentic = [&claim](const RescueCommitment& c) {
-                return c.sdp == ComputeSdp(claim.type, claim.secret, c.root);
+            const CommitmentAuthFn is_authentic = [&sdp_hasher](const RescueCommitment& c) {
+                return c.sdp == sdp_hasher.Finalize(c.root);
             };
             cache_it = aid_cache.emplace(aid, lookup_active(aid, override_consumed, is_authentic)).first;
         }
@@ -830,7 +848,7 @@ bool ValidateBreakGlassTx(
         }
 
         const uint256 root = ComputeMerkleRootFromProof(leaf, claim.merkle_proof);
-        const uint256 expected_sdp = ComputeSdp(claim.type, claim.secret, root);
+        const uint256 expected_sdp = sdp_hasher.Finalize(root);
         if (root != res.active->root || expected_sdp != res.active->sdp) {
             reject_reason = "bad-txns-rescue-sdp-mismatch";
             debug_message = "reveal digest/Merkle proof does not match active commitment SDP/root";

@@ -392,6 +392,9 @@ public:
         const uint256& aid,
         const std::function<bool(const uint256& sdp, const uint256& root)>& is_authentic) = 0;
 
+    //! Return true iff the exact MRC v1 (aid, sdp, root) commitment triple is already indexed.
+    virtual bool hasRescueCommitmentTriple(const uint256& aid, const uint256& sdp, const uint256& root) = 0;
+
     //! Get internal node context. Useful for testing, but not
     //! accessible across processes.
     virtual node::NodeContext* context() { return nullptr; }

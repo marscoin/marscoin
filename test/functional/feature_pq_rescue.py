@@ -392,16 +392,86 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         info = node.getrescuecommitment(aid_02.hex())
         assert_equal(len(info["commitments"]), 4)
 
-        # F2: Replaying an identical (AID, SDP, R) triple in a later block must be ignored
-        # (prevents adversary replaying an expired/dead commitment ahead of a replacement).
-        w.postrescuecommitment(aid_02.hex(), sdp_02.hex(), root_02.hex())
-        self.generatetoaddress(node, 1, pq_miner_addr)  # height 111
-        assert_equal(len(node.getrescuecommitment(aid_02.hex())["commitments"]), 4)
+        # R2-1: Single-use (AID, SDP, R) triple enforcement in BOTH postrescuecommitment RPC
+        # and mempool policy ("rescue-commitment-duplicate-triple", covering Electrum/raw txs).
+        assert_raises_rpc_error(
+            -4,
+            "single-use",
+            w.postrescuecommitment,
+            aid_02.hex(),
+            sdp_02.hex(),
+            root_02.hex(),
+        )
+        utxo_dup = next(u for u in w.listunspent() if u["amount"] >= 5)
+        dup_tx = CTransaction()
+        dup_tx.version = 2
+        dup_tx.vin = [CTxIn(COutPoint(int(utxo_dup["txid"], 16), utxo_dup["vout"]), b"", 0xFFFFFFFE)]
+        dup_tx.vout = [
+            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_02, root_02)),
+            CTxOut(int(round(float(utxo_dup["amount"]) * COIN)) - COMMIT_BURN - 50_000, pq_dest_spk),
+        ]
+        dup_signed = w.signrawtransactionwithwallet(dup_tx.serialize().hex())
+        dup_acc = node.testmempoolaccept([dup_signed["hex"]])[0]
+        assert_equal(dup_acc["allowed"], False)
+        assert_equal(dup_acc["reject-reason"], "rescue-commitment-duplicate-triple")
+
+        # Set up two small helper wallets at height 111..112:
+        # 1) w_exp: pre-emptive commitment that will expire unconsumed at H_BG + E_LIFE (R2-1 test)
+        # 2) w_combo: combo(wif) wallet to verify cross-script H3/duplicate-AID guard (P2PKH vs P2WPKH)
+        node.createwallet(wallet_name="rescue_exp", descriptors=True)
+        w_exp = node.get_wallet_rpc("rescue_exp")
+        exp_legacy_addr = w_exp.getnewaddress("exp_coin", "legacy")
+        w.sendtoaddress(exp_legacy_addr, 1.0)
+
+        node.createwallet(wallet_name="rescue_combo", descriptors=True, blank=True)
+        w_combo = node.get_wallet_rpc("rescue_combo")
+        combo_k = bytes.fromhex("77" * 32)
+        combo_wif = privkey_to_wif(combo_k)
+        combo_raw = f"combo({combo_wif})"
+        combo_info = node.getdescriptorinfo(combo_raw)
+        imp_combo = w_combo.importdescriptors([{"desc": f"{combo_raw}#{combo_info['checksum']}", "timestamp": "now"}])
+        assert imp_combo[0]["success"], imp_combo
+        combo_pkh_addr = node.deriveaddresses(node.getdescriptorinfo(f"pkh({combo_wif})")["descriptor"])[0]
+        combo_wpkh_addr = node.deriveaddresses(node.getdescriptorinfo(f"wpkh({combo_wif})")["descriptor"])[0]
+        w.sendtoaddress(combo_pkh_addr, 1.0)
 
         # F4 (H3 residual) & F5 (duplicate AID guard):
         # Fund a brand-new unlocked coin to holder_legacy_addr AFTER holder_plan locked its original UTXOs.
         w.sendtoaddress(holder_legacy_addr, 2.0)
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 111
+
+        # Build & commit w_exp's pre-emptive plan (unconsumed -> expires at H_BG + E_LIFE = 160),
+        # and build w_combo's plan locking combo_pkh_addr BEFORE sending a coin to combo_wpkh_addr!
+        exp_plan1 = w_exp.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3], "lock_inputs": False})
+        assert_equal(len(exp_plan1["plans"]), 1)
+        ep1 = exp_plan1["plans"][0]
+        w.postrescuecommitment(ep1["aid"], ep1["sdp"], ep1["reveal_set_root"])
+
+        combo_plan = w_combo.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3]})
+        assert_equal(combo_plan["locked_inputs"], 1)
+        cp0 = combo_plan["plans"][0]
+        w.sendtoaddress(combo_wpkh_addr, 1.0)
         self.generatetoaddress(node, 1, pq_miner_addr)  # height 112
+
+        # R2-3: Even though combo_wpkh_addr has a DIFFERENT scriptPubKey than locked combo_pkh_addr,
+        # they share the same EC pubkey (type 0x01 secret), so BOTH postrescuecommitment and
+        # buildrescueplan must refuse!
+        assert_raises_rpc_error(
+            -6,
+            "locked rescue-plan address",
+            w_combo.postrescuecommitment,
+            cp0["aid"],
+            cp0["sdp"],
+            cp0["reveal_set_root"],
+        )
+        assert_raises_rpc_error(
+            -4,
+            "already has locked coins",
+            w_combo.buildrescueplan,
+            dest_pq2,
+            {"secret_type": "key"},
+        )
+
         # F4: postrescuecommitment MUST still refuse to spend the new unlocked coin at holder_legacy_addr
         # (doing so would publish holder_legacy_addr's pubkey / type 0x01 secret!).
         assert_raises_rpc_error(
@@ -556,6 +626,34 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         assert_equal(info_exp["consumed"], True)
         assert_equal(info_exp["permanently_closed"], True)
         assert "active" not in info_exp
+
+        # R2-1: Unconsumed pre-emptive commitment ep1 has now expired at height H_BG + E_LIFE.
+        # Re-posting the exact expired triple MUST be refused by both postrescuecommitment and
+        # mempool policy; rebuilding the plan with identical inputs/destination/fee_rates MUST
+        # produce a fresh salted reveal_set_root R that succeeds!
+        ep1_status = node.getrescuecommitment(ep1["aid"])
+        assert_equal(ep1_status["found"], True)
+        assert_equal(ep1_status["consumed"], False)
+        assert "active" not in ep1_status
+        assert_raises_rpc_error(
+            -4,
+            "single-use",
+            w.postrescuecommitment,
+            ep1["aid"],
+            ep1["sdp"],
+            ep1["reveal_set_root"],
+        )
+        exp_plan2 = w_exp.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3], "lock_inputs": False})
+        assert_equal(len(exp_plan2["plans"]), 1)
+        ep2 = exp_plan2["plans"][0]
+        assert_equal(ep2["aid"], ep1["aid"])
+        assert ep2["reveal_set_root"] != ep1["reveal_set_root"], "rebuilt plan must salt R to avoid single-use triple collision"
+        assert ep2["sdp"] != ep1["sdp"]
+        w.postrescuecommitment(ep2["aid"], ep2["sdp"], ep2["reveal_set_root"])
+        self.generatetoaddress(node, 1, pq_miner_addr)
+        ep2_status = node.getrescuecommitment(ep2["aid"])
+        assert_equal(ep2_status["active"]["root"], ep2["reveal_set_root"])
+        assert_equal(ep2_status["active"]["sdp"], ep2["sdp"])
 
         # --- WO-015 wallet RPCs: postrescuecommitment, broadcastrescuereveal (P2PKH + P2WSH), same-seed 0x03 refusal ---
         for hp in holder_plan["plans"]:

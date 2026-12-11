@@ -266,8 +266,10 @@ carrying it, ordered by `(height, tx_pos, vout_pos)` (all distinct `(AID, SDP, R
 retained so a lower-`tx_pos` blind squatter in the same block cannot shadow the owner's
 authentic commitment, while exact replays of a previously indexed `(AID, SDP, R)` triple are
 ignored so an adversary cannot re-submit an expired/dead commitment ahead of an owner's
-replacement). It is updated in block connect and disconnect with undo data, like
-the UTXO set.
+replacement). Each `(AID, SDP, R)` triple is **single-use** across the lifetime of the chain:
+mempool policy rejects transactions carrying an already-indexed triple (`rescue-commitment-duplicate-triple`)
+and wallets salt `R` on plan rebuild so re-committing after expiry always produces a fresh triple.
+It is updated in block connect and disconnect with undo data, like the UTXO set.
 
 - **Expiry.** A commitment at height `c` expires at height `max(c, H_bg) + E`,
   unless it has been consumed. Pre-emptive commitments therefore stay alive until
@@ -370,10 +372,10 @@ that commitment expires. Nothing else can ever use that `AID` again.
 |---|---|
 | Junk commitments | Cost `COMMIT_BURN` plus fees each; bounded by block weight; expire after `E` |
 | Blind `AID` squatting (copying an `AID` from mempool with a random `SDP` to land earlier in a block) | Defeated: `MRC v1` commits `(AID, SDP, R)` and only authentic commitments satisfying `SDP == H(type ‖ X ‖ R)` can become active; earlier junk entries are skipped automatically (and cached per `AID` in `RescueDB`) |
-| Replaying an owner's expired/dead `(AID, SDP, R)` ahead of a replacement commitment | Defeated: `RescueDB` deduplicates `(AID, SDP, R)` triples permanently across blocks (with exact rollback on reorg), ignoring byte-identical replays |
+| Replaying an owner's expired/dead `(AID, SDP, R)` ahead of a replacement commitment | Defeated: `(AID, SDP, R)` triples are single-use (`RescueDB` ignores byte-identical replays forever with exact reorg rollback, mempool policy rejects already-indexed triples with `rescue-commitment-duplicate-triple`, and `buildrescueplan` salts `R` with a random leaf so rebuilt plans always yield a fresh triple) |
 | Front-running a hashed output's commitment with a valid `SDP` | Impossible: computing a valid `(AID, SDP)` pair requires `X` |
 | Front-running an exposed output with a key secret | Possible, which is why exposed outputs need derivation secrets and why the grace period exists |
-| Owner commits to the wrong `R` | The owner waits until `E` (`63,000` blocks, ~90 days on mainnet) for that commitment to expire, then commits again. `X` stays secret meanwhile |
+| Owner commits to the wrong `R` or lets a pre-emptive commitment expire unconsumed | The owner waits until `E` (`63,000` blocks, ~90 days on mainnet) for that commitment to expire, rebuilds the plan with a fresh salted `R` (since triples are single-use), and commits again. `X` stays secret meanwhile |
 | Censoring an owner's reveal | Delays the rescue; can't steal it (3.6). Censoring commitments is possible but untargeted, because commitments are hiding |
 | Commitments that reference a P2WPQH output | Irrelevant: P2WPQH never needs rescue |
 

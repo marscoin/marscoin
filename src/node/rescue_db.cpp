@@ -84,6 +84,11 @@ uint32_t RescueDB::GetSchemaVersion() const
     return version;
 }
 
+bool RescueDB::HasCommitmentTriple(const uint256& aid, const uint256& sdp, const uint256& root) const
+{
+    return m_db->Exists(MakeTripleKey(aid, sdp, root));
+}
+
 std::optional<rescue::RescueAidState> RescueDB::ReadAidState(
     const uint256& aid,
     size_t max_commitments,
@@ -186,6 +191,8 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
 
     // With is_authentic (H1), consult the per-AID authentic-index cache so stacked
     // junk commitments are scanned at most once per AID (amortized O(log N) lookup).
+    // Eviction prefers keeping entries with larger scanned spans so 4,096 cheap 1-junk
+    // throwaway AIDs cannot evict a heavy AID's scan cache.
     res.has_unexpired = true;
     std::optional<uint32_t> cached_auth_idx;
     uint32_t scan_start = lo;
@@ -193,7 +200,7 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
         LOCK(m_auth_cache_mutex);
         auto it = m_auth_cache.find(aid);
         if (it != m_auth_cache.end()) {
-            const AuthScanCache& entry = it->second;
+            AuthScanCache& entry = it->second;
             if (lo >= entry.scanned_start && lo <= entry.scanned_end) {
                 auto auth_it = std::lower_bound(entry.authentic_indices.begin(), entry.authentic_indices.end(), lo);
                 if (auth_it != entry.authentic_indices.end() && *auth_it < meta.count) {
@@ -201,6 +208,9 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
                 } else {
                     scan_start = std::min(entry.scanned_end, meta.count);
                 }
+                const uint32_t span = entry.scanned_end - entry.scanned_start;
+                m_auth_cache_evict.erase(entry.evict_it);
+                entry.evict_it = m_auth_cache_evict.emplace(EvictKey{span, ++m_auth_cache_seq, aid}).first;
             }
         }
     }
@@ -241,29 +251,44 @@ rescue::AidActiveLookupResult RescueDB::LookupActiveCommitment(
         LOCK(m_auth_cache_mutex);
         auto it = m_auth_cache.find(aid);
         if (scan_start == lo) {
+            const uint32_t new_span = scanned_end - lo;
             if (it == m_auth_cache.end()) {
-                if (m_auth_cache.size() >= MAX_AUTH_CACHE_AIDS && !m_auth_cache_order.empty()) {
-                    m_auth_cache.erase(m_auth_cache_order.front());
-                    m_auth_cache_order.pop_front();
+                bool admit = true;
+                if (m_auth_cache.size() >= MAX_AUTH_CACHE_AIDS && !m_auth_cache_evict.empty()) {
+                    const auto victim_it = m_auth_cache_evict.begin();
+                    if (new_span < victim_it->span) {
+                        // Refuse to let a cheaper throwaway AID displace a heavier cached scan.
+                        admit = false;
+                    } else {
+                        const uint256 victim_aid = victim_it->aid;
+                        m_auth_cache_evict.erase(victim_it);
+                        m_auth_cache.erase(victim_aid);
+                    }
                 }
-                m_auth_cache_order.push_back(aid);
-                AuthScanCache fresh;
-                fresh.scanned_start = lo;
-                fresh.scanned_end = scanned_end;
-                if (found_auth_idx) fresh.authentic_indices.push_back(*found_auth_idx);
-                fresh.order_it = std::prev(m_auth_cache_order.end());
-                m_auth_cache.emplace(aid, std::move(fresh));
+                if (admit) {
+                    AuthScanCache fresh;
+                    fresh.scanned_start = lo;
+                    fresh.scanned_end = scanned_end;
+                    if (found_auth_idx) fresh.authentic_indices.push_back(*found_auth_idx);
+                    fresh.evict_it = m_auth_cache_evict.emplace(EvictKey{new_span, ++m_auth_cache_seq, aid}).first;
+                    m_auth_cache.emplace(aid, std::move(fresh));
+                }
             } else {
                 it->second.scanned_start = lo;
                 it->second.scanned_end = scanned_end;
                 it->second.authentic_indices.clear();
                 if (found_auth_idx) it->second.authentic_indices.push_back(*found_auth_idx);
+                m_auth_cache_evict.erase(it->second.evict_it);
+                it->second.evict_it = m_auth_cache_evict.emplace(EvictKey{new_span, ++m_auth_cache_seq, aid}).first;
             }
         } else if (it != m_auth_cache.end() && it->second.scanned_end == scan_start) {
             it->second.scanned_end = scanned_end;
             if (found_auth_idx) {
                 it->second.authentic_indices.push_back(*found_auth_idx);
             }
+            const uint32_t updated_span = it->second.scanned_end - it->second.scanned_start;
+            m_auth_cache_evict.erase(it->second.evict_it);
+            it->second.evict_it = m_auth_cache_evict.emplace(EvictKey{updated_span, ++m_auth_cache_seq, aid}).first;
         }
     }
     return res;
@@ -294,7 +319,7 @@ bool RescueDB::SetBestBlock(const uint256& block_hash)
     }
     LOCK(m_auth_cache_mutex);
     m_auth_cache.clear();
-    m_auth_cache_order.clear();
+    m_auth_cache_evict.clear();
     return true;
 }
 
@@ -499,7 +524,7 @@ bool RescueDB::RevertBlock(const uint256& block_hash, const uint256& prev_block_
         for (const auto& [aid, _] : dirty_meta) {
             auto it = m_auth_cache.find(aid);
             if (it != m_auth_cache.end()) {
-                m_auth_cache_order.erase(it->second.order_it);
+                m_auth_cache_evict.erase(it->second.evict_it);
                 m_auth_cache.erase(it);
             }
         }

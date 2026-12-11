@@ -823,8 +823,13 @@ BOOST_AUTO_TEST_CASE(rescue_db_triple_dedup_auth_cache_and_schema_version)
         BOOST_CHECK(act.active->sdp == sdp_fresh);
 
         // Reorg back past block 100 removes the 'T' dedup marker so a competing fork can index it cleanly.
+        BOOST_CHECK(db.HasCommitmentTriple(aid, sdp_dead, root_dead));
+        BOOST_CHECK(db.HasCommitmentTriple(aid, sdp_fresh, root_fresh));
         BOOST_REQUIRE(db.RevertBlock(make_bhash(1, 130), make_bhash(1, 100)));
+        BOOST_CHECK(!db.HasCommitmentTriple(aid, sdp_fresh, root_fresh));
+        BOOST_CHECK(db.HasCommitmentTriple(aid, sdp_dead, root_dead));
         BOOST_REQUIRE(db.RevertBlock(make_bhash(1, 100), uint256{}));
+        BOOST_CHECK(!db.HasCommitmentTriple(aid, sdp_dead, root_dead));
         {
             rescue::RescueBlockDelta d;
             d.appended.push_back({aid, rescue::RescueCommitment{100, 0, 0, sdp_dead, root_dead}});
@@ -953,6 +958,66 @@ BOOST_AUTO_TEST_CASE(rescue_db_triple_dedup_auth_cache_and_schema_version)
             BOOST_CHECK(fresh_db.GetBestBlock().IsNull());
             BOOST_CHECK_EQUAL(fresh_db.GetSchemaVersion(), node::RescueDB::SCHEMA_VERSION);
         }
+    }
+
+    // 4) R2-2: SdpHasher prefix pre-hashing matches ComputeSdp bit-for-bit (including 10 KB secrets),
+    // and span-based cache eviction prevents 4096+ cheap 1-junk throwaway AIDs from evicting a heavy AID.
+    {
+        std::vector<unsigned char> big_secret(rescue::MAX_MRR_PAYLOAD_SIZE, 0xA5);
+        rescue::SdpHasher hasher{rescue::SECRET_KEY, big_secret};
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint256 r = make_hash("sdp-root", i);
+            BOOST_CHECK(hasher.Finalize(r) == rescue::ComputeSdp(rescue::SECRET_KEY, big_secret, r));
+        }
+
+        node::RescueDB db{DBParams{
+            .path = "",
+            .cache_bytes = 2 << 20,
+            .memory_only = true,
+            .wipe_data = true,
+            .obfuscate = false,
+        }};
+        const auto params = MakeTestParams(/*h_r=*/1, /*h_bg=*/1000, /*d=*/5, /*e=*/63000, /*w=*/10, /*l=*/10);
+        const uint256 aid_heavy = make_hash("aid-heavy", 0);
+        const uint256 sdp_heavy = make_hash("sdp-heavy-real", 0);
+        const uint256 root_heavy = make_hash("root-heavy-real", 0);
+        const size_t flood_count = node::RescueDB::MAX_AUTH_CACHE_AIDS + 128;
+
+        {
+            rescue::RescueBlockDelta d;
+            d.appended.reserve(51 + flood_count);
+            for (uint32_t i = 0; i < 50; ++i) {
+                d.appended.push_back({aid_heavy, rescue::RescueCommitment{10, i, 0, make_hash("hsdp", i), make_hash("hroot", i)}});
+            }
+            d.appended.push_back({aid_heavy, rescue::RescueCommitment{10, 50, 0, sdp_heavy, root_heavy}});
+            for (uint32_t i = 0; i < flood_count; ++i) {
+                d.appended.push_back({make_hash("aid-flood", i), rescue::RescueCommitment{10, 100 + i, 0, make_hash("fsdp", i), make_hash("froot", i)}});
+            }
+            BOOST_REQUIRE(db.ApplyBlock(make_bhash(7, 10), uint256{}, 10, d));
+        }
+
+        size_t heavy_calls = 0;
+        auto heavy_auth = [&](const rescue::RescueCommitment& c) {
+            ++heavy_calls;
+            return c.sdp == sdp_heavy && c.root == root_heavy;
+        };
+        const auto h0 = db.LookupActiveCommitment(aid_heavy, 1005, params, std::nullopt, heavy_auth);
+        BOOST_REQUIRE(h0.active.has_value());
+        BOOST_CHECK_EQUAL(h0.active_index, 50U);
+        BOOST_CHECK_EQUAL(heavy_calls, 51U);
+
+        // Flood cache past MAX_AUTH_CACHE_AIDS with cheap 1-entry throwaway AIDs.
+        auto never_auth = [](const rescue::RescueCommitment&) { return false; };
+        for (uint32_t i = 0; i < flood_count; ++i) {
+            const auto fl = db.LookupActiveCommitment(make_hash("aid-flood", i), 1005, params, std::nullopt, never_auth);
+            BOOST_CHECK(fl.found && fl.has_unexpired && !fl.active.has_value());
+        }
+
+        // Heavy AID (span=51) must survive eviction with ZERO rescan calls!
+        const auto h1 = db.LookupActiveCommitment(aid_heavy, 1006, params, std::nullopt, heavy_auth);
+        BOOST_REQUIRE(h1.active.has_value());
+        BOOST_CHECK_EQUAL(h1.active_index, 50U);
+        BOOST_CHECK_EQUAL(heavy_calls, 51U);
     }
 }
 

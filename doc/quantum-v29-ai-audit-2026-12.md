@@ -134,6 +134,16 @@ The independent external auditor re-reviewed every source hunk of `07cbb9291e..5
 | **F5** | LOW | `buildrescueplan` did not check for existing locked plans, pending commitments, or on-chain unexpired/consumed commitments for the same `AID` | Added `interfaces::Chain::getRescueAidStatus()` (authenticating against `SDP` so blind squatters cannot DoS planning) plus wallet locked-script & pending-commitment checks; refuses consumed `AID`s unconditionally and refuses duplicate active `AID`s unless `allow_duplicate_aid: true`. Functional tested in `feature_pq_rescue.py`. |
 | **F6** | LOW | `buildrescueplan` derivation-scope warning stated `W` of first reveal instead of `max(H_bg + W, first_reveal_height + D)` | Updated warning text to state `max(H_bg + W, first_reveal_height + D)` and commitment expiry accurately. |
 
+### Follow-up Re-Audit Round 2 (`57e683e7d6..7b9e4d3843` -> Conditional Go Confirmed)
+
+The external auditor verified all 7 prior items fixed and flagged 2 break-glass-only residuals plus a `combo()` cross-script note, all resolved cleanly with zero wire-format changes:
+
+| Item | Sev | Finding | Remediation & Verification |
+| :--- | :---: | :--- | :--- |
+| **R2-1** | MED (break-glass / pre-`H_r` wallet UX) | Single-use `(AID, SDP, R)` triple dedup made re-posting an expired commitment (or deterministically rebuilt identical plan) silently ignored by `ApplyBlock` | Added `RescueDB::HasCommitmentTriple` + `interfaces::Chain::hasRescueCommitmentTriple`, rejected already-indexed (or in-tx duplicate) triples in mempool policy (`rescue-commitment-duplicate-triple`, protecting Core, Electrum, and aggregators alike), refused indexed triples in `postrescuecommitment`, salted `R` with 1 random 32-byte dummy leaf in `buildrescueplan` so every rebuild yields a fresh `(SDP, R)`, and documented single-use triples in spec §3.4 & §3.7. Tested in `pq_rescue_tests.cpp` & `feature_pq_rescue.py`. |
+| **R2-2** | LOW–MED (break-glass DoS) | FIFO eviction over `4096` cached AIDs allowed `4096` cheap 1-junk throwaway AIDs to evict a heavy AID's scan cache, and `ComputeSdp` re-hashed up to 10 KB of `type \|\| X` per candidate | Switched `m_auth_cache` to smallest-span-first eviction (refusing admission when `new_span < smallest.span`) and introduced `rescue::SdpHasher` to pre-hash `type \|\| X` once per lookup (cleansing its SHA-256 buffer on destruction). Tested in `pq_rescue_tests.cpp`. |
+| **R2-3** | LOW (`H3` `combo()` residual) | `postrescuecommitment` / `buildrescueplan` compared locked `scriptPubKey`s only, missing sibling script forms (`P2WPKH`/`P2SH-P2WPKH`/`P2PK`) of the same EC key in `combo()` wallets | Added `CollectScriptKeyIdentifiers` / `SharesLockedKeyOrScript` matching both `scriptPubKey` and underlying EC pubkey / `type 0x01` preimage across script forms. Tested in `feature_pq_rescue.py`. |
+
 ## Verification & Next Gate
 
 - **Static / hygiene checks:** `test/lint/lint-config-macros.py` clean, `contrib/devtools/check-slhdsa-vendor.sh` (`14/14` files byte-identical to upstream `a0fc1ff253930060d0246aebca06c2538eb92b88`, zero unpinned extra files), `gitleaks` clean (`0` leaks).

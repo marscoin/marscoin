@@ -14,6 +14,7 @@
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
+#include <random.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <script/signingprovider.h>
@@ -209,6 +210,45 @@ std::set<CScript> CollectWalletSpentScripts(const CWallet& wallet) EXCLUSIVE_LOC
     return spent;
 }
 
+//! Collect all type-0x01 preimages and underlying EC pubkeys associated with `spk`
+//! (e.g., P2PKH, P2WPKH, P2SH-P2WPKH, and P2PK forms of the same key in a combo() wallet)
+//! so H3 and duplicate-AID guards match across script forms of the same key.
+void CollectScriptKeyIdentifiers(const CWallet& wallet, const CScript& spk, std::set<std::vector<unsigned char>>& ids_out) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    if (const auto sec = ExtractType01Secret(wallet, spk)) {
+        ids_out.insert(*sec);
+        if (sec->size() == 22 && (*sec)[0] == OP_0 && (*sec)[1] == 20) {
+            if (const auto provider = wallet.GetSolvingProvider(spk)) {
+                CKeyID id{uint160{Span<const unsigned char>{sec->data() + 2, 20}}};
+                CPubKey pk;
+                if (provider->GetPubKey(id, pk) && pk.IsValid()) {
+                    ids_out.emplace(pk.begin(), pk.end());
+                }
+            }
+        }
+    }
+    std::vector<std::vector<unsigned char>> sols;
+    if (Solver(spk, sols) == TxoutType::PUBKEY && sols.size() == 1 && !sols[0].empty()) {
+        ids_out.insert(sols[0]);
+    }
+}
+
+bool SharesLockedKeyOrScript(
+    const CWallet& wallet,
+    const CScript& spk,
+    const std::set<CScript>& locked_spks,
+    const std::set<std::vector<unsigned char>>& locked_key_ids) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    if (locked_spks.count(spk) > 0) return true;
+    if (locked_key_ids.empty()) return false;
+    std::set<std::vector<unsigned char>> cand_ids;
+    CollectScriptKeyIdentifiers(wallet, spk, cand_ids);
+    for (const auto& id : cand_ids) {
+        if (locked_key_ids.count(id) > 0) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 RPCHelpMan postrescuecommitment()
@@ -277,6 +317,16 @@ RPCHelpMan postrescuecommitment()
             }
             EnsureWalletIsUnlocked(*pwallet);
 
+            // Commitment triples (AID, SDP, R) are single-use in RescueDB; refuse re-posting
+            // an already-indexed (active or expired) triple so users never burn COMMIT_BURN
+            // on a commitment that RescueDB::ApplyBlock would silently ignore.
+            if (pwallet->chain().hasRescueCommitmentTriple(aid, sdp, root)) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    "REFUSED: rescue commitment triple (aid, sdp, root) is already indexed on-chain. "
+                    "Commitment triples are single-use; rebuild your plan with buildrescueplan to generate "
+                    "a fresh reveal_set_root (R) and SDP before re-committing.");
+            }
+
             const CScript mrc_script = rescue::BuildCommitmentScript(aid, sdp, root);
             const bool pq_active = pwallet->IsPQActive();
             const bool pq_only = cp.IsBreakGlassActive(next_height) || cp.IsBreakGlassMempoolCutoff(next_height);
@@ -344,16 +394,19 @@ RPCHelpMan postrescuecommitment()
                         return pq_attempt;
                     }
                 }
-                // H3 residual guard: collect scriptPubKeys of all locked coins (including
-                // rescue-plan inputs) so legacy fallback never spends a newly received
-                // unlocked coin at a rescue-plan address and exposes its type 0x01 pubkey.
+                // H3 residual guard: collect scriptPubKeys and key identifiers of all locked coins
+                // (including rescue-plan inputs and sibling script forms of the same key in combo()
+                // wallets) so legacy fallback never exposes a rescue-plan key's type 0x01 pubkey.
                 std::vector<COutPoint> locked_ops;
                 pwallet->ListLockedCoins(locked_ops);
                 std::set<CScript> locked_spks;
+                std::set<std::vector<unsigned char>> locked_key_ids;
                 for (const COutPoint& op : locked_ops) {
                     if (const CWalletTx* wtx = pwallet->GetWalletTx(op.hash)) {
                         if (op.n < wtx->tx->vout.size()) {
-                            locked_spks.insert(wtx->tx->vout[op.n].scriptPubKey);
+                            const CScript& lspk = wtx->tx->vout[op.n].scriptPubKey;
+                            locked_spks.insert(lspk);
+                            CollectScriptKeyIdentifiers(*pwallet, lspk, locked_key_ids);
                         }
                     }
                 }
@@ -372,7 +425,7 @@ RPCHelpMan postrescuecommitment()
                 std::vector<COutput> safe_candidates;
                 bool skipped_locked_addr_coin = false;
                 for (const COutput& out : fb_avail.All()) {
-                    if (locked_spks.count(out.txout.scriptPubKey) > 0) {
+                    if (SharesLockedKeyOrScript(*pwallet, out.txout.scriptPubKey, locked_spks, locked_key_ids)) {
                         skipped_locked_addr_coin = true;
                         continue;
                     }
@@ -550,8 +603,8 @@ RPCHelpMan buildrescueplan()
             UniValue rates_out(UniValue::VARR);
             if (options.exists("fee_rates")) {
                 const auto& arr = options["fee_rates"].get_array();
-                if (arr.empty() || arr.size() > rescue::MAX_REVEAL_SET_LEAVES) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "fee_rates must contain 1..4096 entries");
+                if (arr.empty() || arr.size() >= rescue::MAX_REVEAL_SET_LEAVES) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "fee_rates must contain 1..4095 entries (1 leaf slot reserved for random root salt)");
                 }
                 for (size_t i = 0; i < arr.size(); ++i) {
                     const CFeeRate r{AmountFromValue(arr[i], /*decimals=*/3)};
@@ -727,16 +780,19 @@ RPCHelpMan buildrescueplan()
                 }
             }
 
-            // Collect locked coin scriptPubKeys and pending unconfirmed rescue commitments
-            // so buildrescueplan warns/refuses when creating a second plan for an AID
-            // that already has a locked plan or active commitment.
+            // Collect locked coin scriptPubKeys/key identifiers and pending unconfirmed rescue
+            // commitments so buildrescueplan warns/refuses when creating a second plan for an
+            // AID that already has a locked plan or active commitment.
             std::vector<COutPoint> existing_locked_ops;
             pwallet->ListLockedCoins(existing_locked_ops);
             std::set<CScript> locked_spks;
+            std::set<std::vector<unsigned char>> locked_key_ids;
             for (const COutPoint& op : existing_locked_ops) {
                 if (const CWalletTx* wtx = pwallet->GetWalletTx(op.hash)) {
                     if (op.n < wtx->tx->vout.size()) {
-                        locked_spks.insert(wtx->tx->vout[op.n].scriptPubKey);
+                        const CScript& lspk = wtx->tx->vout[op.n].scriptPubKey;
+                        locked_spks.insert(lspk);
+                        CollectScriptKeyIdentifiers(*pwallet, lspk, locked_key_ids);
                     }
                 }
             }
@@ -756,10 +812,11 @@ RPCHelpMan buildrescueplan()
             for (PlanGroup& g : groups) {
                 const uint256 aid = rescue::ComputeAid(g.secret_type, g.secret);
                 const std::string aid_hex = HexStr(aid);
+                const rescue::SdpHasher sdp_hasher{g.secret_type, g.secret};
                 const auto aid_status = pwallet->chain().getRescueAidStatus(
                     aid,
-                    [&](const uint256& sdp_c, const uint256& root_c) {
-                        return rescue::ComputeSdp(g.secret_type, g.secret, root_c) == sdp_c;
+                    [&sdp_hasher](const uint256& sdp_c, const uint256& root_c) {
+                        return sdp_hasher.Finalize(root_c) == sdp_c;
                     });
                 if (aid_status == interfaces::Chain::RescueAidStatus::CONSUMED) {
                     throw JSONRPCError(RPC_WALLET_ERROR,
@@ -767,10 +824,14 @@ RPCHelpMan buildrescueplan()
                 }
                 bool has_locked_same_key = false;
                 if (g.secret_type == rescue::SECRET_KEY) {
-                    for (const COutput& out : g.inputs) {
-                        if (locked_spks.count(out.txout.scriptPubKey) > 0) {
-                            has_locked_same_key = true;
-                            break;
+                    if (locked_key_ids.count(g.secret) > 0) {
+                        has_locked_same_key = true;
+                    } else {
+                        for (const COutput& out : g.inputs) {
+                            if (SharesLockedKeyOrScript(*pwallet, out.txout.scriptPubKey, locked_spks, locked_key_ids)) {
+                                has_locked_same_key = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -840,14 +901,16 @@ RPCHelpMan buildrescueplan()
                     chunks.push_back(std::move(cur));
                 }
 
-                if (chunks.size() * fee_rates.size() > rescue::MAX_REVEAL_SET_LEAVES) {
+                // Reserve 1 leaf slot for a random 32-byte salt leaf so rebuilding a plan after
+                // expiry always yields a fresh (AID, SDP, R) triple.
+                const size_t max_leaves = chunks.size() * fee_rates.size() + 1;
+                if (max_leaves > rescue::MAX_REVEAL_SET_LEAVES) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER,
-                        strprintf("Rescue plan requires %u reveal leaves (%u batch(es) x %u fee tier(s)), exceeding MAX_REVEAL_SET_LEAVES (%u); reduce the number of fee_rates tiers",
-                                  chunks.size() * fee_rates.size(), chunks.size(), fee_rates.size(), rescue::MAX_REVEAL_SET_LEAVES));
+                        strprintf("Rescue plan requires %u reveal leaves (%u batch(es) x %u fee tier(s) + 1 salt leaf), exceeding MAX_REVEAL_SET_LEAVES (%u); reduce the number of fee_rates tiers",
+                                  max_leaves, chunks.size(), fee_rates.size(), rescue::MAX_REVEAL_SET_LEAVES));
                 }
 
                 size_t est_depth = 0;
-                const size_t max_leaves = chunks.size() * fee_rates.size();
                 while ((size_t{1} << est_depth) < max_leaves) ++est_depth;
 
                 struct Draft {
@@ -903,9 +966,18 @@ RPCHelpMan buildrescueplan()
                     continue;
                 }
 
+                // Add one random 32-byte salt leaf so rebuilding a plan after expiry (even with
+                // identical UTXOs, destination, fee rates, and block height) always produces a
+                // fresh reveal_set_root R and SDP that never collides with the single-use triple index.
+                uint256 salt_leaf;
+                do {
+                    GetStrongRandBytes(Span<unsigned char>{salt_leaf.data(), 32});
+                } while (std::find(leaves.begin(), leaves.end(), salt_leaf) != leaves.end());
+                leaves.push_back(salt_leaf);
+
                 const auto tree = rescue::BuildSortedMerkleTree(leaves);
                 CHECK_NONFATAL(tree.has_value());
-                const uint256 sdp = rescue::ComputeSdp(g.secret_type, g.secret, tree->root);
+                const uint256 sdp = sdp_hasher.Finalize(tree->root);
                 const CScript mrc = rescue::BuildCommitmentScript(aid, sdp, tree->root);
 
                 UniValue variants(UniValue::VARR);

@@ -7,6 +7,7 @@
 
 #include <consensus/amount.h>
 #include <consensus/params.h>
+#include <hash.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <serialize.h>
@@ -159,6 +160,23 @@ uint256 ComputeAid(uint8_t secret_type, Span<const unsigned char> secret);
 
 //! Compute SDP = TaggedHash("Marscoin/Rescue/sdp", type || secret || root).
 uint256 ComputeSdp(uint8_t secret_type, Span<const unsigned char> secret, const uint256& root);
+
+//! Pre-hashed TaggedHash("Marscoin/Rescue/sdp", type || secret) prefix state so scanning
+//! multiple candidate commitments hashes the (up to 10 KB) secret once per lookup instead
+//! of once per candidate commitment. Cleanses internal SHA-256 buffer on destruction.
+class SdpHasher
+{
+private:
+    HashWriter m_prefix;
+
+public:
+    SdpHasher(uint8_t secret_type, Span<const unsigned char> secret);
+    ~SdpHasher();
+    SdpHasher(const SdpHasher&) = delete;
+    SdpHasher& operator=(const SdpHasher&) = delete;
+
+    uint256 Finalize(const uint256& root) const;
+};
 
 //! Build canonical 103-byte OP_RETURN <"MRC\x01" || AID || SDP || R>.
 CScript BuildCommitmentScript(const uint256& aid, const uint256& sdp, const uint256& root);

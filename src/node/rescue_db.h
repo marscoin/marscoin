@@ -13,10 +13,11 @@
 
 #include <cstdint>
 #include <limits>
-#include <list>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <vector>
 
 namespace node {
@@ -41,27 +42,42 @@ public:
     //! Unversioned (0): legacy pre-H1 format without RescueCommitment::root.
     //! Version 2: 100-byte MRC v1 (RescueCommitment::root) + ('T', aid, sdp, root) triple dedup index.
     static constexpr uint32_t SCHEMA_VERSION{2};
+    //! Bounded per-AID authentic-index cache capacity (evicts smallest scanned span first).
+    static constexpr size_t MAX_AUTH_CACHE_AIDS{4096};
 
 private:
+    struct EvictKey {
+        uint32_t span{0};
+        uint64_t seq{0};
+        uint256 aid;
+
+        friend bool operator<(const EvictKey& a, const EvictKey& b)
+        {
+            return std::tie(a.span, a.seq, a.aid) < std::tie(b.span, b.seq, b.aid);
+        }
+    };
+
     struct AuthScanCache {
         uint32_t scanned_start{0};
         uint32_t scanned_end{0};
         std::vector<uint32_t> authentic_indices;
-        std::list<uint256>::iterator order_it;
+        std::set<EvictKey>::iterator evict_it;
     };
-
-    static constexpr size_t MAX_AUTH_CACHE_AIDS{4096};
 
     std::unique_ptr<CDBWrapper> m_db;
     mutable Mutex m_auth_cache_mutex;
+    mutable uint64_t m_auth_cache_seq GUARDED_BY(m_auth_cache_mutex){0};
     mutable std::map<uint256, AuthScanCache> m_auth_cache GUARDED_BY(m_auth_cache_mutex);
-    mutable std::list<uint256> m_auth_cache_order GUARDED_BY(m_auth_cache_mutex);
+    mutable std::set<EvictKey> m_auth_cache_evict GUARDED_BY(m_auth_cache_mutex);
 
 public:
     explicit RescueDB(const DBParams& db_params);
 
     //! Return persisted schema version (0 if absent / legacy unversioned DB).
     uint32_t GetSchemaVersion() const;
+
+    //! Return true iff the exact (aid, sdp, root) triple is already indexed in this DB.
+    bool HasCommitmentTriple(const uint256& aid, const uint256& sdp, const uint256& root) const;
 
     //! Read persistent commitment/consumption state for an AID (capped to max_commitments for RPC safety).
     std::optional<rescue::RescueAidState> ReadAidState(

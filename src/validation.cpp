@@ -1010,6 +1010,26 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // feerate later.
     if (!bypass_limits && !args.m_package_feerates && !CheckFeeRate(ws.m_vsize, ws.m_modified_fees, state)) return false;
 
+    // Reject MRC v1 commitments whose (AID, SDP, R) triple is already indexed (or duplicated
+    // within the same tx) by mempool policy so users, wallets, and aggregators cannot silently
+    // burn COMMIT_BURN on a single-use triple that RescueDB::ApplyBlock would ignore.
+    if (rescue_params.IsRescueActive(next_block_height)) {
+        if (const node::RescueDB* rdb = m_active_chainstate.GetRescueDB()) {
+            std::set<std::tuple<uint256, uint256, uint256>> seen_triples;
+            for (const CTxOut& txout : tx.vout) {
+                uint256 aid, sdp, root;
+                if (rescue::ParseCommitmentOutput(txout, rescue_params.nRescueCommitBurn, aid, sdp, root)) {
+                    if (!seen_triples.emplace(aid, sdp, root).second ||
+                        rdb->HasCommitmentTriple(aid, sdp, root)) {
+                        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY,
+                                             "rescue-commitment-duplicate-triple",
+                                             "rescue commitment (AID, SDP, R) triple is already indexed and cannot be reused");
+                    }
+                }
+            }
+        }
+    }
+
     // Emergency Rescue / Break-Glass mempool gate (WO-014 / MQ-38; ordered after
     // standardness & feerate checks to prevent free DoS and peer-disconnect across
     // height boundaries — WO-026 P0-L3 / P1-M3 / P1-M4 / P2-4).
