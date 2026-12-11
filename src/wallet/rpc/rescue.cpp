@@ -194,33 +194,52 @@ bool DestMatchesSeedPQAddresses(Span<const unsigned char> seed, const CScript& d
     return false;
 }
 
+std::set<CScript> CollectWalletSpentScripts(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    std::set<CScript> spent;
+    for (const auto& [txid, wtx] : wallet.mapWallet) {
+        if (wtx.isAbandoned() || wallet.GetTxDepthInMainChain(wtx) < 0) continue;
+        for (const CTxIn& in : wtx.tx->vin) {
+            const auto prev_it = wallet.mapWallet.find(in.prevout.hash);
+            if (prev_it != wallet.mapWallet.end() && in.prevout.n < prev_it->second.tx->vout.size()) {
+                spent.insert(prev_it->second.tx->vout[in.prevout.n].scriptPubKey);
+            }
+        }
+    }
+    return spent;
+}
+
 } // namespace
 
 RPCHelpMan postrescuecommitment()
 {
     return RPCHelpMan{"postrescuecommitment",
         "Creates, signs, and broadcasts a canonical MRC v1 Emergency Rescue commitment transaction\n"
-        "(OP_RETURN <\"MRC\\x01\" || AID || SDP>) burning at least COMMIT_BURN (default 0.01 MARS)\n"
-        "(WO-015 / MQ-36..38). AID and SDP are 64-char raw wire-order hex strings.\n"
+        "(OP_RETURN <\"MRC\\x01\" || AID || SDP || R>) burning at least COMMIT_BURN (default 0.01 MARS)\n"
+        "(WO-015 / MQ-36..38). AID, SDP, and R are 64-char raw wire-order hex strings.\n"
+        "Locked rescue-plan inputs are never spent to fund commitments; P2WPQH UTXOs are preferred\n"
+        "when available to avoid exposing additional legacy public keys.\n"
         + HELP_REQUIRING_PASSPHRASE,
         {
             {"aid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "32-byte AID in raw wire-order hex"},
             {"sdp", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "32-byte SDP in raw wire-order hex"},
-            {"burn_amount", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"0.01 MARS (minimum COMMIT_BURN)"}, "Amount in MARS to burn in the MRC commitment output"},
+            {"root", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "32-byte reveal-set Merkle root R in raw wire-order hex"},
+            {"burn_amount", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"0.01 MARS (minimum COMMIT_BURN)"}, "Amount in MARS to burn in the MRC commitment output (max 10 MARS safety cap)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR_HEX, "txid", "broadcast transaction ID"},
                 {RPCResult::Type::STR_HEX, "aid", "committed AID (wire-order hex)"},
                 {RPCResult::Type::STR_HEX, "sdp", "committed SDP (wire-order hex)"},
+                {RPCResult::Type::STR_HEX, "root", "committed reveal-set root R (wire-order hex)"},
                 {RPCResult::Type::STR_AMOUNT, "burn_amount", "burned commitment amount"},
                 {RPCResult::Type::STR_AMOUNT, "fee", "transaction fee paid"},
-                {RPCResult::Type::STR_HEX, "script_pubkey_hex", "canonical 70-byte MRC v1 OP_RETURN script"},
+                {RPCResult::Type::STR_HEX, "script_pubkey_hex", "canonical 103-byte MRC v1 OP_RETURN script"},
             }
         },
         RPCExamples{
-            HelpExampleCli("postrescuecommitment", "\"<aid_hex>\" \"<sdp_hex>\"")
-            + HelpExampleCli("postrescuecommitment", "\"<aid_hex>\" \"<sdp_hex>\" 0.01")
+            HelpExampleCli("postrescuecommitment", "\"<aid_hex>\" \"<sdp_hex>\" \"<root_hex>\"")
+            + HelpExampleCli("postrescuecommitment", "\"<aid_hex>\" \"<sdp_hex>\" \"<root_hex>\" 0.01")
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
         {
@@ -229,14 +248,21 @@ RPCHelpMan postrescuecommitment()
 
             const uint256 aid = ParseWireHex256(request.params[0].get_str(), "aid");
             const uint256 sdp = ParseWireHex256(request.params[1].get_str(), "sdp");
+            const uint256 root = ParseWireHex256(request.params[2].get_str(), "root");
 
             const Consensus::Params& cp = Params().GetConsensus();
             const CAmount min_burn = cp.nRescueCommitBurn;
-            const CAmount burn_amount = request.params[2].isNull() ? min_burn : AmountFromValue(request.params[2]);
+            const CAmount max_burn = std::max<CAmount>(10 * COIN, min_burn * 1000);
+            const CAmount burn_amount = request.params[3].isNull() ? min_burn : AmountFromValue(request.params[3]);
             if (burn_amount < min_burn) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER,
                     strprintf("burn_amount (%s) is below minimum COMMIT_BURN (%s)",
                               FormatMoney(burn_amount), FormatMoney(min_burn)));
+            }
+            if (burn_amount > max_burn) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                    strprintf("burn_amount (%s) exceeds safety cap (%s); refusing accidental excessive burn",
+                              FormatMoney(burn_amount), FormatMoney(max_burn)));
             }
 
             pwallet->BlockUntilSyncedToCurrentChain();
@@ -251,64 +277,78 @@ RPCHelpMan postrescuecommitment()
             }
             EnsureWalletIsUnlocked(*pwallet);
 
-            const CScript mrc_script = rescue::BuildCommitmentScript(aid, sdp);
-            CCoinControl cc;
-            if (pwallet->IsPQActive()) {
-                cc.m_change_type = OutputType::BECH32_PQ;
-            }
-            // After H_bg (or during pre-H_bg mempool cutoff), commitments can only be funded
-            // from P2WPQH UTXOs. Pick the minimum number of largest safe PQ inputs needed to
-            // cover burn_amount + estimated fee so we never sign the entire wallet or exceed
-            // MAX_STANDARD_TX_WEIGHT.
-            std::vector<COutput> pq_candidates;
+            const CScript mrc_script = rescue::BuildCommitmentScript(aid, sdp, root);
+            const bool pq_active = pwallet->IsPQActive();
             const bool pq_only = cp.IsBreakGlassActive(next_height) || cp.IsBreakGlassMempoolCutoff(next_height);
-            if (pq_only) {
+
+            // Gather unlocked safe P2WPQH UTXOs. After H_bg (or during pre-H_bg cutoff),
+            // commitments MUST be funded from P2WPQH UTXOs. Before H_bg, prefer P2WPQH
+            // UTXOs when available to avoid exposing another legacy pubkey (H3).
+            // Locked coins (including rescue-plan inputs locked by buildrescueplan) are
+            // skipped both here and in CreateTransaction's default coin selection.
+            std::vector<COutput> pq_candidates;
+            if (pq_only || pq_active) {
                 CoinFilterParams filter;
                 filter.only_spendable = true;
+                filter.skip_locked = true;
                 const auto avail = AvailableCoins(*pwallet, nullptr, std::nullopt, filter);
                 for (const COutput& out : avail.All()) {
                     if (out.safe && rescue::IsP2WPQHScript(out.txout.scriptPubKey)) {
                         pq_candidates.push_back(out);
                     }
                 }
-                if (pq_candidates.empty()) {
-                    throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS,
-                        "Break-glass active/imminent and wallet has no spendable P2WPQH UTXOs to fund commitment; "
-                        "submit (aid, sdp) to a stateless rescue aggregator instead");
-                }
                 std::sort(pq_candidates.begin(), pq_candidates.end(),
                           [](const COutput& a, const COutput& b) { return a.txout.nValue > b.txout.nValue; });
-                cc.m_allow_other_inputs = false;
+            }
+            if (pq_only && pq_candidates.empty()) {
+                throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS,
+                    "Break-glass active/imminent and wallet has no unlocked spendable P2WPQH UTXOs to fund commitment; "
+                    "submit (aid, sdp, root) to a stateless rescue aggregator instead");
             }
 
             std::vector<CRecipient> recipients{
                 CRecipient{CNoDestination{mrc_script}, burn_amount, /*fSubtractFeeFromAmount=*/false},
             };
-            auto build_commit_tx = [&]() -> util::Result<CreatedTransactionResult> {
-                if (!pq_only) {
-                    return CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+            auto build_pq_commit_tx = [&]() -> util::Result<CreatedTransactionResult> {
+                CCoinControl pq_cc;
+                if (pq_active) {
+                    pq_cc.m_change_type = OutputType::BECH32_PQ;
                 }
-                const CFeeRate min_rate = GetMinimumFeeRate(*pwallet, cc, /*feeCalc=*/nullptr);
+                pq_cc.m_allow_other_inputs = false;
+                const CFeeRate min_rate = GetMinimumFeeRate(*pwallet, pq_cc, /*feeCalc=*/nullptr);
                 // ~2,015 vB per P2WPQH input (SLH-DSA-SHA2-128s); keep tx under MAX_STANDARD_TX_WEIGHT (400,000 WU).
                 constexpr int64_t EST_PQ_INPUT_VB = 2050;
                 constexpr size_t MAX_PQ_INPUTS = 48;
                 CAmount selected_val = 0;
                 size_t selected_cnt = 0;
                 const size_t limit = std::min(pq_candidates.size(), MAX_PQ_INPUTS);
-                bilingual_str last_err;
+                bilingual_str last_err{_("Insufficient P2WPQH funds")};
                 for (size_t i = 0; i < limit; ++i) {
-                    cc.Select(pq_candidates[i].outpoint);
+                    pq_cc.Select(pq_candidates[i].outpoint);
                     selected_val += pq_candidates[i].txout.nValue;
                     ++selected_cnt;
                     const CAmount est_fee = min_rate.GetFee(static_cast<int64_t>(selected_cnt) * EST_PQ_INPUT_VB + 200);
                     if (selected_val < burn_amount + est_fee && i + 1 < limit) {
                         continue;
                     }
-                    auto attempt = CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
+                    auto attempt = CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, pq_cc, /*sign=*/true);
                     if (attempt) return attempt;
                     last_err = util::ErrorString(attempt);
                 }
                 return util::Error{last_err};
+            };
+            auto build_commit_tx = [&]() -> util::Result<CreatedTransactionResult> {
+                if (!pq_candidates.empty()) {
+                    auto pq_attempt = build_pq_commit_tx();
+                    if (pq_attempt || pq_only) {
+                        return pq_attempt;
+                    }
+                }
+                CCoinControl cc;
+                if (pq_active) {
+                    cc.m_change_type = OutputType::BECH32_PQ;
+                }
+                return CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, cc, /*sign=*/true);
             };
             auto created = build_commit_tx();
             if (!created) {
@@ -323,6 +363,7 @@ RPCHelpMan postrescuecommitment()
             res.pushKV("txid", tx->GetHash().GetHex());
             res.pushKV("aid", HexStr(aid));
             res.pushKV("sdp", HexStr(sdp));
+            res.pushKV("root", HexStr(root));
             res.pushKV("burn_amount", ValueFromAmount(burn_amount));
             res.pushKV("fee", ValueFromAmount(created->fee));
             res.pushKV("script_pubkey_hex", HexStr(mrc_script));
@@ -336,15 +377,18 @@ RPCHelpMan buildrescueplan()
     return RPCHelpMan{"buildrescueplan",
         "Builds commit-delay-reveal Quantum Emergency Rescue plans with multi-tier fee variants\n"
         "(no-RBF resilience) targeting a native P2WPQH (mars1z...) destination (WO-015 / MQ-38).\n"
+        "Requires BOTH P2WPQH (H_pq) and emergency rescue (H_r) to be active on this chain.\n"
         "WARNING: KEEP THE RETURNED PLAN SECRET until commitment maturity (commit_height + D);\n"
         "the signed reveal tx hex embeds the rescue secret X.\n"
+        "By default, persistently locks all plan inputs so postrescuecommitment and normal spends\n"
+        "cannot invalidate the reveal set (H3).\n"
         "Strictly REFUSES type 0x03 (raw BIP32 seed) if dest_pq_address belongs to a wpq()\n"
-        "wallet derived from the same seed (decision D-08).\n"
+        "wallet derived from the same seed (D-08) or without explicit acknowledge_seed_reveal=true (M1).\n"
         + HELP_REQUIRING_PASSPHRASE,
         {
             {"dest_pq_address", RPCArg::Type::STR, RPCArg::Optional::NO, "Destination native P2WPQH (witness v2) address"},
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "Optional plan configuration", {
-                {"secret_type", RPCArg::Type::STR, RPCArg::Default{"key"}, "Rescue secret mode: \"key\" (0x01 hashed outputs), \"node\" (0x02 64B BIP32 hardened node), or \"seed\" (0x03 16..64B BIP32 seed)"},
+                {"secret_type", RPCArg::Type::STR, RPCArg::Default{"key"}, "Rescue secret mode: \"key\" (0x01 hashed outputs), \"node\" (0x02 64B BIP32 hardened node; path must have exactly 1 hardened step at index 0), or \"seed\" (0x03 16..64B BIP32 seed; all path steps unhardened)"},
                 {"secret_hex", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Required for secret_type=\"node\" (64B key||chaincode) or \"seed\" (16..64B BIP32 seed)"},
                 {"input_paths", RPCArg::Type::OBJ_USER_KEYS, RPCArg::Optional::OMITTED, "For \"node\"/\"seed\": map of \"txid:vout\" -> array of uint32 BIP32 path indices (hardened = index | 0x80000000)", {
                     {"txid:vout", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "BIP32 derivation path steps", {
@@ -354,6 +398,8 @@ RPCHelpMan buildrescueplan()
                 {"fee_rates", RPCArg::Type::ARR, RPCArg::DefaultHint{"[1, 2, 5]"}, "Fee-rate tiers in sat/vB committed into the same sorted Merkle root R", {
                     {"rate", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Fee rate in sat/vB"},
                 }},
+                {"lock_inputs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Persistently lock all inputs included in the plan so normal spends and postrescuecommitment cannot invalidate the reveal set"},
+                {"acknowledge_seed_reveal", RPCArg::Type::BOOL, RPCArg::Default{false}, "Required (true) for secret_type=\"seed\" to acknowledge on-chain master seed disclosure and confirm dest_pq_address uses a completely independent seed"},
             }},
         },
         RPCResult{
@@ -361,7 +407,9 @@ RPCHelpMan buildrescueplan()
                 {RPCResult::Type::NUM, "version", "plan format version (1)"},
                 {RPCResult::Type::STR, "destination", "destination P2WPQH address"},
                 {RPCResult::Type::STR, "secret_type", "effective secret mode (key, node, or seed)"},
-                {RPCResult::Type::STR, "warning", "secrecy reminder"},
+                {RPCResult::Type::STR, "warning", "secrecy and operational guidance"},
+                {RPCResult::Type::NUM, "locked_inputs", "number of plan inputs persistently locked in the wallet"},
+                {RPCResult::Type::NUM, "exposed_input_count", "number of key-mode inputs whose pubkey/script was already seen spent by this wallet"},
                 {RPCResult::Type::ARR, "fee_rates_sat_vb", "committed fee tiers", {
                     {RPCResult::Type::NUM, "", "fee rate in sat/vB"},
                 }},
@@ -371,12 +419,14 @@ RPCHelpMan buildrescueplan()
                         {RPCResult::Type::STR_HEX, "aid", "32-byte AID (wire-order hex)"},
                         {RPCResult::Type::STR_HEX, "sdp", "32-byte SDP (wire-order hex)"},
                         {RPCResult::Type::STR_HEX, "reveal_set_root", "32-byte sorted Merkle root R"},
-                        {RPCResult::Type::STR_HEX, "mrc_script_hex", "70-byte canonical MRC v1 OP_RETURN script"},
+                        {RPCResult::Type::STR_HEX, "mrc_script_hex", "103-byte canonical MRC v1 OP_RETURN script"},
                         {RPCResult::Type::STR_AMOUNT, "min_burn", "minimum burn required (0.01 MARS)"},
                         {RPCResult::Type::NUM, "input_count", "number of legacy UTXOs covered"},
+                        {RPCResult::Type::NUM, "batch_count", "number of reveal transactions per fee tier committed under R"},
                         {RPCResult::Type::STR_AMOUNT, "input_value", "sum of covered input values"},
                         {RPCResult::Type::ARR, "variants", "signed fee-variant reveal transactions committed to R", {
                             {RPCResult::Type::OBJ, "", "", {
+                                {RPCResult::Type::NUM, "batch", "zero-based batch index within this AID"},
                                 {RPCResult::Type::NUM, "tier", "zero-based fee tier index"},
                                 {RPCResult::Type::NUM, "fee_rate_sat_vb", "fee rate in sat/vB"},
                                 {RPCResult::Type::STR_AMOUNT, "fee", "transaction fee"},
@@ -410,6 +460,20 @@ RPCHelpMan buildrescueplan()
             const std::string stype_str = options.exists("secret_type") ? options["secret_type"].get_str() : "key";
             if (stype_str != "key" && stype_str != "node" && stype_str != "seed") {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "secret_type must be \"key\", \"node\", or \"seed\"");
+            }
+            const bool lock_inputs = options.exists("lock_inputs") ? options["lock_inputs"].get_bool() : true;
+            const bool ack_seed_reveal = options.exists("acknowledge_seed_reveal") ? options["acknowledge_seed_reveal"].get_bool() : false;
+
+            // Fail closed before doing any key derivation or signing if PQ or rescue is inactive (H2).
+            const Consensus::Params& cp = Params().GetConsensus();
+            pwallet->BlockUntilSyncedToCurrentChain();
+            {
+                LOCK(pwallet->cs_wallet);
+                const int next_height = pwallet->GetLastBlockHeight() + 1;
+                if (!pwallet->IsPQActive() || !cp.IsRescueActive(next_height)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR,
+                        "Rescue plan creation is disabled: both P2WPQH (H_pq) and emergency rescue (H_r) must be active on this chain");
+                }
             }
 
             std::vector<CFeeRate> fee_rates;
@@ -458,10 +522,11 @@ RPCHelpMan buildrescueplan()
                     if (parsed_secret.size() < rescue::MIN_SEED_SIZE || parsed_secret.size() > rescue::MAX_SEED_SIZE) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "type 0x03 seed secret_hex must be 16..64 bytes");
                     }
-                    // CRITICAL SAFETY GUARD (D-08 / WO-015):
+                    // CRITICAL SAFETY GUARD (D-08 / WO-015 / M1):
                     // Revealing a BIP32 seed exposes wpq() PQ HD keys derived from that same seed!
-                    // Inspect ALL loaded wallets (not just the RPC target wallet) as well as
-                    // direct key derivation for unloaded/external destinations.
+                    // Inspect ALL loaded wallets as well as direct key derivation for unloaded/external
+                    // destinations, AND require explicit acknowledge_seed_reveal=true because an
+                    // unloaded wallet at an arbitrary account/index cannot be checked exhaustively.
                     bool same_seed_wallet = false;
                     WalletContext& wallet_ctx = EnsureWalletContext(request.context);
                     for (const std::shared_ptr<CWallet>& w : GetWallets(wallet_ctx)) {
@@ -477,17 +542,27 @@ RPCHelpMan buildrescueplan()
                             "derived from the same seed. Provide a dest_pq_address from a DIFFERENT-SEED wallet, "
                             "or use secret_type=\"node\" (0x02) instead.");
                     }
+                    if (!ack_seed_reveal) {
+                        throw JSONRPCError(RPC_WALLET_ERROR,
+                            "REFUSED: type 0x03 seed rescue publishes your raw master seed on-chain and cannot "
+                            "exhaustively verify unloaded wallets at arbitrary accounts/indices. Pass "
+                            "\"acknowledge_seed_reveal\": true only after confirming dest_pq_address belongs to a "
+                            "completely separate seed (or prefer secret_type=\"node\" for hardened BIP32 wallets).");
+                    }
                 }
                 if (!options.exists("input_paths") || !options["input_paths"].isObject()) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "input_paths object mapping \"txid:vout\" -> [uint32...] is required for node/seed rescue");
                 }
             }
 
-            pwallet->BlockUntilSyncedToCurrentChain();
             LOCK(pwallet->cs_wallet);
+            const int next_height = pwallet->GetLastBlockHeight() + 1;
+            if (!pwallet->IsPQActive() || !cp.IsRescueActive(next_height)) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    "Rescue plan creation is disabled: both P2WPQH (H_pq) and emergency rescue (H_r) must be active on this chain");
+            }
             EnsureWalletIsUnlocked(*pwallet);
 
-            const Consensus::Params& cp = Params().GetConsensus();
             const CAmount pq_dust = std::max(
                 GetDustThreshold(CTxOut{0, dest_spk}, pwallet->chain().relayDustFee()),
                 pwallet->chain().relayMinFee().GetFee(2016) + 1);
@@ -513,14 +588,19 @@ RPCHelpMan buildrescueplan()
             };
             std::vector<PlanGroup> groups;
             bool warn_derivation_scope = (stype_str == "seed");
+            int64_t exposed_input_count = 0;
 
             if (stype_str == "key") {
+                const std::set<CScript> spent_scripts = CollectWalletSpentScripts(*pwallet);
                 std::map<std::vector<unsigned char>, PlanGroup> by_secret;
                 for (const COutput& out : avail.All()) {
                     if (!out.safe) continue;
                     if (!rescue::IsLegacyScriptRequiringRescue(out.txout.scriptPubKey)) continue;
                     const auto sec = ExtractType01Secret(*pwallet, out.txout.scriptPubKey);
                     if (!sec) continue;
+                    if (spent_scripts.count(out.txout.scriptPubKey) > 0 || pwallet->IsSpentKey(out.txout.scriptPubKey)) {
+                        ++exposed_input_count;
+                    }
                     auto& g = by_secret[*sec];
                     if (g.secret.empty()) {
                         g.secret_type = rescue::SECRET_KEY;
@@ -545,16 +625,16 @@ RPCHelpMan buildrescueplan()
                     const auto& parr = ipaths[key].get_array();
                     std::vector<uint32_t> path;
                     path.reserve(parr.size());
-                    size_t hardened_steps = 0;
                     for (size_t k = 0; k < parr.size(); ++k) {
-                        const uint32_t step = parr[k].getInt<uint32_t>();
-                        if ((step & rescue::BIP32_HARDENED_BIT) != 0) ++hardened_steps;
-                        path.push_back(step);
+                        path.push_back(parr[k].getInt<uint32_t>());
                     }
                     if (!rescue::VerifyDerivationSecretMatch(parsed_sid, g.secret, path, out.txout.scriptPubKey, dummy_steps)) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "path for " + key + " does not derive the spent output (or lacks a hardened step for type 0x02)");
+                        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                            parsed_sid == rescue::SECRET_BIP32_NODE
+                                ? "path for " + key + " does not derive the spent output or violates unique-path rule (type 0x02 requires exactly one hardened step, in first position)"
+                                : "path for " + key + " does not derive the spent output or violates unique-path rule (type 0x03 requires all unhardened steps)");
                     }
-                    if (hardened_steps > 1 || path.size() > 1) {
+                    if (path.size() > 1) {
                         warn_derivation_scope = true;
                     }
                     matched_keys.insert(key);
@@ -578,44 +658,70 @@ RPCHelpMan buildrescueplan()
             }
 
             UniValue plans_arr(UniValue::VARR);
+            std::vector<COutPoint> outpoints_to_lock;
             for (PlanGroup& g : groups) {
-                if (g.inputs.size() > rescue::MAX_CLAIMS_PER_TX) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER,
-                        strprintf("Rescue plan group has %u inputs, exceeding MAX_CLAIMS_PER_TX (%u); split inputs across multiple plans",
-                                  g.inputs.size(), rescue::MAX_CLAIMS_PER_TX));
-                }
-                CAmount total_in = 0;
-                int64_t inputs_vb = 0;
-                std::map<COutPoint, Coin> coins_map;
-                std::vector<uint32_t> indices;
+                // Partition large input sets for a single AID into multiple reveal transactions
+                // committed into ONE shared sorted Merkle root R (M5) so all batches share the
+                // same AID commitment without conflicting commitments.
+                struct BatchChunk {
+                    std::vector<COutput> inputs;
+                    std::vector<std::vector<uint32_t>> paths;
+                    std::map<COutPoint, Coin> coins_map;
+                    std::vector<uint32_t> indices;
+                    CAmount total_in{0};
+                    int64_t inputs_vb{0};
+                    size_t path_bytes{0};
+                };
+                // Worst-case proof depth is 12 (log2(4096) == 12 -> 384 bytes).
+                constexpr size_t MAX_PROOF_BYTES = 12 * 32;
+                constexpr int64_t SAFE_WEIGHT_BUDGET = MAX_STANDARD_TX_WEIGHT - 8000;
+                const size_t base_payload_bytes = 4 + 3 + 1 + 3 + g.secret.size() + 1 + MAX_PROOF_BYTES + 3;
+
+                std::vector<BatchChunk> chunks;
+                BatchChunk cur;
                 for (size_t i = 0; i < g.inputs.size(); ++i) {
                     const COutput& out = g.inputs[i];
-                    total_in += out.txout.nValue;
-                    inputs_vb += (out.input_bytes > 0 ? out.input_bytes : 150);
-                    coins_map.emplace(out.outpoint, Coin{out.txout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false});
-                    indices.push_back(static_cast<uint32_t>(i));
+                    const int64_t in_vb = (out.input_bytes > 0 ? out.input_bytes : 150);
+                    const size_t in_pbytes = g.paths.empty() ? 0 : (1 + 4 * g.paths[i].size());
+
+                    const size_t next_cnt = cur.inputs.size() + 1;
+                    const size_t next_payload = base_payload_bytes + next_cnt * 4 + cur.path_bytes + in_pbytes;
+                    const size_t next_chunks = (next_payload + MAX_SCRIPT_ELEMENT_SIZE - 1) / MAX_SCRIPT_ELEMENT_SIZE;
+                    const size_t next_mrr_out = 8 + 3 + 1 + next_payload + next_chunks * 3;
+                    const int64_t next_weight = (12 + cur.inputs_vb + in_vb + 43 + static_cast<int64_t>(next_mrr_out)) * WITNESS_SCALE_FACTOR + static_cast<int64_t>(next_cnt) * 16;
+
+                    if (!cur.inputs.empty() &&
+                        (next_cnt > rescue::MAX_CLAIMS_PER_TX ||
+                         next_payload > rescue::MAX_MRR_PAYLOAD_SIZE ||
+                         next_weight > SAFE_WEIGHT_BUDGET)) {
+                        chunks.push_back(std::move(cur));
+                        cur = BatchChunk{};
+                    }
+                    const uint32_t idx = static_cast<uint32_t>(cur.inputs.size());
+                    cur.inputs.push_back(out);
+                    if (!g.paths.empty()) cur.paths.push_back(g.paths[i]);
+                    cur.coins_map.emplace(out.outpoint, Coin{out.txout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false});
+                    cur.indices.push_back(idx);
+                    cur.total_in += out.txout.nValue;
+                    cur.inputs_vb += in_vb;
+                    cur.path_bytes += in_pbytes;
+                }
+                if (!cur.inputs.empty()) {
+                    chunks.push_back(std::move(cur));
                 }
 
-                // Estimate exact MRR payload & multi-chunk OP_RETURN output size with worst-case proof depth.
-                size_t est_depth = 0;
-                while ((size_t{1} << est_depth) < fee_rates.size()) ++est_depth;
-                size_t est_path_bytes = 0;
-                for (const auto& p : g.paths) {
-                    est_path_bytes += 1 + 4 * p.size();
-                }
-                const size_t est_payload_bytes =
-                    4 + 3 + 1 + 3 + g.secret.size() + 1 + est_depth * 32 + 3 + g.inputs.size() * 4 + est_path_bytes;
-                if (est_payload_bytes > rescue::MAX_MRR_PAYLOAD_SIZE) {
+                if (chunks.size() * fee_rates.size() > rescue::MAX_REVEAL_SET_LEAVES) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER,
-                        strprintf("Estimated MRR reveal payload (%u B) exceeds MAX_MRR_PAYLOAD_SIZE (%u B); reduce inputs per plan",
-                                  est_payload_bytes, rescue::MAX_MRR_PAYLOAD_SIZE));
+                        strprintf("Rescue plan requires %u reveal leaves (%u batch(es) x %u fee tier(s)), exceeding MAX_REVEAL_SET_LEAVES (%u); reduce the number of fee_rates tiers",
+                                  chunks.size() * fee_rates.size(), chunks.size(), fee_rates.size(), rescue::MAX_REVEAL_SET_LEAVES));
                 }
-                const size_t est_chunks = (est_payload_bytes + MAX_SCRIPT_ELEMENT_SIZE - 1) / MAX_SCRIPT_ELEMENT_SIZE;
-                const size_t est_mrr_script = 1 + est_payload_bytes + est_chunks * 3;
-                const size_t est_mrr_out_bytes = 8 + 3 + est_mrr_script;
-                const int64_t est_tx_vb = 12 + inputs_vb + 43 + static_cast<int64_t>(est_mrr_out_bytes);
+
+                size_t est_depth = 0;
+                const size_t max_leaves = chunks.size() * fee_rates.size();
+                while ((size_t{1} << est_depth) < max_leaves) ++est_depth;
 
                 struct Draft {
+                    size_t batch_idx;
                     size_t tier;
                     CFeeRate rate;
                     CAmount fee;
@@ -625,20 +731,43 @@ RPCHelpMan buildrescueplan()
                 };
                 std::vector<Draft> drafts;
                 std::vector<uint256> leaves;
-                for (size_t ti = 0; ti < fee_rates.size(); ++ti) {
-                    const CAmount fee = fee_rates[ti].GetFee(est_tx_vb);
-                    if (total_in <= fee + pq_dust) continue;
-                    CMutableTransaction mtx;
-                    mtx.version = 2;
-                    mtx.nLockTime = 0;
-                    for (const COutput& out : g.inputs) {
-                        mtx.vin.emplace_back(out.outpoint, CScript{}, 0xFFFFFFFE);
+                CAmount group_total_in = 0;
+                size_t group_input_count = 0;
+                for (size_t bi = 0; bi < chunks.size(); ++bi) {
+                    const BatchChunk& ch = chunks[bi];
+                    const size_t est_payload_bytes =
+                        4 + 3 + 1 + 3 + g.secret.size() + 1 + est_depth * 32 + 3 + ch.inputs.size() * 4 + ch.path_bytes;
+                    if (est_payload_bytes > rescue::MAX_MRR_PAYLOAD_SIZE) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                            strprintf("Estimated MRR reveal payload (%u B) exceeds MAX_MRR_PAYLOAD_SIZE (%u B) for batch %u",
+                                      est_payload_bytes, rescue::MAX_MRR_PAYLOAD_SIZE, bi));
                     }
-                    const CAmount out_val = total_in - fee;
-                    mtx.vout.emplace_back(out_val, dest_spk);
-                    const uint256 d = rescue::ComputeRevealDigest(CTransaction{mtx}, mtx.vout.size());
-                    drafts.push_back(Draft{ti, fee_rates[ti], fee, out_val, std::move(mtx), d});
-                    leaves.push_back(d);
+                    const size_t est_chunks = (est_payload_bytes + MAX_SCRIPT_ELEMENT_SIZE - 1) / MAX_SCRIPT_ELEMENT_SIZE;
+                    const size_t est_mrr_script = 1 + est_payload_bytes + est_chunks * 3;
+                    const size_t est_mrr_out_bytes = 8 + 3 + est_mrr_script;
+                    const int64_t est_tx_vb = 12 + ch.inputs_vb + 43 + static_cast<int64_t>(est_mrr_out_bytes);
+
+                    bool batch_has_draft = false;
+                    for (size_t ti = 0; ti < fee_rates.size(); ++ti) {
+                        const CAmount fee = fee_rates[ti].GetFee(est_tx_vb);
+                        if (ch.total_in <= fee + pq_dust) continue;
+                        CMutableTransaction mtx;
+                        mtx.version = 2;
+                        mtx.nLockTime = 0;
+                        for (const COutput& out : ch.inputs) {
+                            mtx.vin.emplace_back(out.outpoint, CScript{}, 0xFFFFFFFE);
+                        }
+                        const CAmount out_val = ch.total_in - fee;
+                        mtx.vout.emplace_back(out_val, dest_spk);
+                        const uint256 d = rescue::ComputeRevealDigest(CTransaction{mtx}, mtx.vout.size());
+                        drafts.push_back(Draft{bi, ti, fee_rates[ti], fee, out_val, std::move(mtx), d});
+                        leaves.push_back(d);
+                        batch_has_draft = true;
+                    }
+                    if (batch_has_draft) {
+                        group_total_in += ch.total_in;
+                        group_input_count += ch.inputs.size();
+                    }
                 }
                 if (drafts.empty()) {
                     continue;
@@ -648,10 +777,12 @@ RPCHelpMan buildrescueplan()
                 CHECK_NONFATAL(tree.has_value());
                 const uint256 aid = rescue::ComputeAid(g.secret_type, g.secret);
                 const uint256 sdp = rescue::ComputeSdp(g.secret_type, g.secret, tree->root);
-                const CScript mrc = rescue::BuildCommitmentScript(aid, sdp);
+                const CScript mrc = rescue::BuildCommitmentScript(aid, sdp, tree->root);
 
                 UniValue variants(UniValue::VARR);
+                std::set<size_t> included_batches;
                 for (Draft& dr : drafts) {
+                    const BatchChunk& ch = chunks[dr.batch_idx];
                     std::vector<uint256> proof;
                     for (const auto& [leaf, pf] : tree->proofs) {
                         if (leaf == dr.digest) {
@@ -664,14 +795,14 @@ RPCHelpMan buildrescueplan()
                     cl.secret = g.secret;
                     ScopedVecCleanse cl_sec_guard{cl.secret};
                     cl.merkle_proof = proof;
-                    cl.input_indices = indices;
-                    cl.paths = g.paths;
+                    cl.input_indices = ch.indices;
+                    cl.paths = ch.paths;
                     auto payload = rescue::EncodeRevealPayload(Span<const rescue::RescueClaim>{&cl, 1});
                     ScopedVecCleanse payload_guard{payload};
                     if (payload.size() > rescue::MAX_MRR_PAYLOAD_SIZE) {
                         throw JSONRPCError(RPC_WALLET_ERROR,
-                            strprintf("Encoded MRR reveal payload (%u B) exceeds MAX_MRR_PAYLOAD_SIZE (%u B); reduce inputs per plan",
-                                      payload.size(), rescue::MAX_MRR_PAYLOAD_SIZE));
+                            strprintf("Encoded MRR reveal payload (%u B) exceeds MAX_MRR_PAYLOAD_SIZE (%u B) for batch %u",
+                                      payload.size(), rescue::MAX_MRR_PAYLOAD_SIZE, dr.batch_idx));
                     }
                     dr.mtx.vout.emplace_back(0, rescue::BuildRevealScript(payload));
                     struct ScopedScriptCleanse {
@@ -683,16 +814,18 @@ RPCHelpMan buildrescueplan()
                     } mrr_script_guard{dr.mtx.vout.back().scriptPubKey};
 
                     std::map<int, bilingual_str> input_errors;
-                    const bool complete = pwallet->SignTransaction(dr.mtx, coins_map, SIGHASH_ALL, input_errors);
+                    const bool complete = pwallet->SignTransaction(dr.mtx, ch.coins_map, SIGHASH_ALL, input_errors);
                     const CTransaction signed_tx{dr.mtx};
                     const int64_t tx_weight = GetTransactionWeight(signed_tx);
                     if (tx_weight > MAX_STANDARD_TX_WEIGHT) {
                         throw JSONRPCError(RPC_WALLET_ERROR,
-                            strprintf("Signed rescue reveal transaction weight (%lld WU) exceeds MAX_STANDARD_TX_WEIGHT (%d WU); reduce inputs per plan",
-                                      tx_weight, MAX_STANDARD_TX_WEIGHT));
+                            strprintf("Signed rescue reveal transaction weight (%lld WU) exceeds MAX_STANDARD_TX_WEIGHT (%d WU) for batch %u",
+                                      tx_weight, MAX_STANDARD_TX_WEIGHT, dr.batch_idx));
                     }
 
+                    included_batches.insert(dr.batch_idx);
                     UniValue vobj(UniValue::VOBJ);
+                    vobj.pushKV("batch", static_cast<int64_t>(dr.batch_idx));
                     vobj.pushKV("tier", static_cast<int64_t>(dr.tier));
                     vobj.pushKV("fee_rate_sat_vb", static_cast<double>(dr.rate.GetFeePerK()) / 1000.0);
                     vobj.pushKV("fee", ValueFromAmount(dr.fee));
@@ -703,6 +836,12 @@ RPCHelpMan buildrescueplan()
                     variants.push_back(std::move(vobj));
                 }
 
+                for (size_t bi : included_batches) {
+                    for (const COutput& out : chunks[bi].inputs) {
+                        outpoints_to_lock.push_back(out.outpoint);
+                    }
+                }
+
                 UniValue pobj(UniValue::VOBJ);
                 pobj.pushKV("secret_type_id", static_cast<int>(g.secret_type));
                 pobj.pushKV("aid", HexStr(aid));
@@ -710,16 +849,30 @@ RPCHelpMan buildrescueplan()
                 pobj.pushKV("reveal_set_root", HexStr(tree->root));
                 pobj.pushKV("mrc_script_hex", HexStr(mrc));
                 pobj.pushKV("min_burn", ValueFromAmount(cp.nRescueCommitBurn));
-                pobj.pushKV("input_count", static_cast<int64_t>(g.inputs.size()));
-                pobj.pushKV("input_value", ValueFromAmount(total_in));
+                pobj.pushKV("input_count", static_cast<int64_t>(group_input_count));
+                pobj.pushKV("batch_count", static_cast<int64_t>(included_batches.size()));
+                pobj.pushKV("input_value", ValueFromAmount(group_total_in));
                 pobj.pushKV("variants", std::move(variants));
                 plans_arr.push_back(std::move(pobj));
             }
 
+            int64_t locked_count = 0;
+            if (lock_inputs && !outpoints_to_lock.empty()) {
+                WalletBatch batch(pwallet->GetDatabase());
+                for (const COutPoint& op : outpoints_to_lock) {
+                    if (pwallet->LockCoin(op, &batch)) {
+                        ++locked_count;
+                    }
+                }
+            }
+
             std::string warning_msg =
                 "KEEP THIS PLAN SECRET until commitment reaches maturity (commit_height + D); signed reveal hex embeds secret X.";
+            if (exposed_input_count > 0) {
+                warning_msg += strprintf(" WARNING: %lld key-mode input(s) appear already exposed on-chain (reused address) and are vulnerable after H_bg + W; prefer migratetopq before H_bg or secret_type=\"node\" if HD-derived.", exposed_input_count);
+            }
             if (warn_derivation_scope) {
-                warning_msg += " When rescuing via BIP32 node (0x02) or seed (0x03), avoid committing a separate child-node AID on the same subtree and ensure all reveal transactions for this AID confirm within the grace window (W) of the first reveal.";
+                warning_msg += " Ensure all reveal transactions committed under this AID confirm within the grace window (W) of the first reveal.";
             }
 
             UniValue res(UniValue::VOBJ);
@@ -727,6 +880,8 @@ RPCHelpMan buildrescueplan()
             res.pushKV("destination", dest_str);
             res.pushKV("secret_type", stype_str);
             res.pushKV("warning", warning_msg);
+            res.pushKV("locked_inputs", locked_count);
+            res.pushKV("exposed_input_count", exposed_input_count);
             res.pushKV("fee_rates_sat_vb", std::move(rates_out));
             res.pushKV("plans", std::move(plans_arr));
             return res;
@@ -800,25 +955,26 @@ RPCHelpMan broadcastrescuereveal()
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "each plan entry must be an object containing a \"variants\" array");
                 }
                 const UniValue& vars = (*entry)["variants"];
-                const UniValue* chosen = nullptr;
+                std::vector<const UniValue*> chosen_list;
                 for (size_t i = 0; i < vars.size(); ++i) {
                     if (vars[i].isObject() && vars[i].exists("tier") && vars[i]["tier"].isNum() &&
                         vars[i]["tier"].getInt<int64_t>() == fee_tier) {
-                        chosen = &vars[i];
-                        break;
+                        chosen_list.push_back(&vars[i]);
                     }
                 }
-                if (!chosen) {
+                if (chosen_list.empty()) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("fee_tier %lld not found in plan variants", fee_tier));
                 }
-                if (!chosen->exists("hex") || !(*chosen)["hex"].isStr()) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "selected variant is missing a \"hex\" string");
+                for (const UniValue* chosen : chosen_list) {
+                    if (!chosen->exists("hex") || !(*chosen)["hex"].isStr()) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "selected variant is missing a \"hex\" string");
+                    }
+                    CMutableTransaction mtx;
+                    if (!DecodeHexTx(mtx, (*chosen)["hex"].get_str())) {
+                        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Failed to decode reveal transaction hex");
+                    }
+                    txs.push_back(MakeTransactionRef(std::move(mtx)));
                 }
-                CMutableTransaction mtx;
-                if (!DecodeHexTx(mtx, (*chosen)["hex"].get_str())) {
-                    throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Failed to decode reveal transaction hex");
-                }
-                txs.push_back(MakeTransactionRef(std::move(mtx)));
             }
 
             UniValue txids(UniValue::VARR);

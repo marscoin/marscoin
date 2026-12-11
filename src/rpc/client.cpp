@@ -318,10 +318,12 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "migratetopq", 1, "dry_run" },
     { "migratetopq", 2, "fee_rate" },
     { "migratetopq", 3, "max_tx_weight" },
-    { "postrescuecommitment", 2, "burn_amount" },
+    { "postrescuecommitment", 3, "burn_amount" },
     { "buildrescueplan", 1, "options" },
     { "buildrescueplan", 1, "input_paths" },
     { "buildrescueplan", 1, "fee_rates" },
+    { "buildrescueplan", 1, "lock_inputs" },
+    { "buildrescueplan", 1, "acknowledge_seed_reveal" },
     { "broadcastrescuereveal", 0, "plan" },
     { "broadcastrescuereveal", 1, "fee_tier" },
 };

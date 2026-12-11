@@ -469,6 +469,7 @@ struct QuantumMigrationStatus
     std::string wallet_name;
     bool migration_enabled{false};
     bool is_descriptor_wallet{false};
+    bool has_pq_descriptors{false};
     bool private_keys_disabled{false};
     std::string phase;
     int tx_count{0};
@@ -515,6 +516,8 @@ struct QuantumMigrationResult
     CAmount total_fee{0};
     CAmount total_output_value{0};
     double estimated_signing_seconds{0.0};
+    bool created_new_pq_root{false};
+    std::string backup_warning;
     std::vector<QuantumMigrationBatch> batches;
 };
 

@@ -357,6 +357,22 @@ void QuantumMigrationDialog::executeMigration()
     }
 
     const BitcoinUnit unit = m_model->getOptionsModel() ? m_model->getOptionsModel()->getDisplayUnit() : BitcoinUnit::BTC;
+    if (!m_status.has_pq_descriptors) {
+        const auto backup_ack = QMessageBox::warning(
+            this,
+            tr("New Post-Quantum Seed Backup Required"),
+            tr("This wallet does not yet have post-quantum (<code>wpq()</code>) keys.<br><br>"
+               "Continuing will generate a <b>brand-new random post-quantum seed root</b> and sweep "
+               "your legacy coins into it. <b>Earlier wallet backups will NOT recover these funds.</b><br><br>"
+               "Do you understand that you MUST create a fresh wallet backup (<b>File → Backup Wallet</b>) "
+               "immediately after migration completes?"),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Cancel);
+        if (backup_ack != QMessageBox::Yes) {
+            return;
+        }
+    }
+
     const QString confirm_text = tr(
         "Sign and broadcast <b>%1</b> migration transaction(s) sweeping <b>%2</b> legacy input(s)?<br><br>"
         "Total input value: <b>%3</b><br>"
@@ -447,6 +463,15 @@ void QuantumMigrationDialog::executeMigration()
     updateActionButtons();
 
     Q_EMIT migrationCompleted();
+
+    if (res->created_new_pq_root) {
+        QMessageBox::information(
+            this,
+            tr("Back Up Your Wallet Now"),
+            tr("Migration broadcast succeeded and created new post-quantum <code>wpq()</code> keys "
+               "that are NOT in any prior backup.<br><br>"
+               "Use <b>File → Backup Wallet</b> right now to save an updated backup."));
+    }
 }
 
 void QuantumMigrationDialog::copyBroadcastTxids()

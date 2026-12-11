@@ -97,6 +97,9 @@ interfaces::QuantumMigrationStatus GetQuantumMigrationStatus(const CWallet& wall
     status.wallet_name = wallet.GetName();
     status.migration_enabled = wallet.IsPQActive();
     status.is_descriptor_wallet = wallet.IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS);
+    status.has_pq_descriptors =
+        wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) != nullptr &&
+        wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr;
     status.private_keys_disabled = wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
     status.tx_count = static_cast<int>(wallet.mapWallet.size());
 
@@ -191,13 +194,15 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
                          "Private keys are disabled for this wallet");
     }
 
+    bool created_new_pq_root = false;
     if (!dry_run) {
         if (wallet.IsLocked()) {
             return MakeError(QuantumMigrationError::UNLOCK_NEEDED,
                              "Error: Please enter the wallet passphrase with walletpassphrase first.");
         }
-        if (!wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false)) {
-            if (const auto res{wallet.SetupMissingPQDescriptors()}; !res) {
+        if (!wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) ||
+            !wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true)) {
+            if (const auto res{wallet.SetupMissingPQDescriptors(&created_new_pq_root)}; !res) {
                 return MakeError(QuantumMigrationError::WALLET_ERROR, util::ErrorString(res).original);
             }
         }
@@ -246,6 +251,17 @@ QuantumMigrationOutcome ExecuteQuantumMigration(
     res.mode = mode;
     res.fee_rate_sat_vb = static_cast<double>(fee_rate.GetFeePerK()) / 1000.0;
     res.max_tx_weight = max_tx_weight;
+    res.created_new_pq_root = created_new_pq_root;
+    if (created_new_pq_root) {
+        res.backup_warning = "New post-quantum wpq() descriptors were created from a fresh random root; "
+                             "back up this wallet immediately because earlier backups do NOT contain these keys.";
+    } else if (dry_run &&
+               (!wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) ||
+                !wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true))) {
+        res.backup_warning = "This wallet does not yet have post-quantum wpq() descriptors. "
+                             "Running migratetopq with dry_run=false will generate a fresh random PQ root; "
+                             "you MUST create a new wallet backup immediately afterwards.";
+    }
 
     const std::set<CScript> spent_scripts = CollectWalletSpentScripts(wallet);
     CoinFilterParams filter;

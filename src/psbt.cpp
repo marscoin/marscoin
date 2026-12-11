@@ -62,6 +62,21 @@ bool ExtractMarsPQKeyData(const PSBTProprietary& prop, std::vector<unsigned char
     }
 }
 
+bool IsWellFormedMarsPQPartialSig(const PSBTProprietary& prop, std::vector<unsigned char>* keydata_out = nullptr)
+{
+    if (prop.identifier != MarsPQIdentifier() || prop.subtype != PSBT_MARSPQ_IN_PARTIAL_SIG) return false;
+    std::vector<unsigned char> keydata;
+    if (!ExtractMarsPQKeyData(prop, keydata) || keydata.empty() || prop.value.empty()) return false;
+    const auto* info = pq::sphincs::GetParamSetInfo(keydata[0]);
+    if (!info || keydata.size() != 1 + info->public_key_size || prop.value[0] != keydata[0]) return false;
+    const size_t base_sig_len = 1 + info->signature_size;
+    const bool valid_len = (prop.value.size() == base_sig_len) ||
+        (prop.value.size() == base_sig_len + 1 && IsValidPQHashType(prop.value.back()) && prop.value.back() != SIGHASH_DEFAULT);
+    if (!valid_len) return false;
+    if (keydata_out) *keydata_out = std::move(keydata);
+    return true;
+}
+
 } // namespace
 
 PartiallySignedTransaction::PartiallySignedTransaction(const CMutableTransaction& tx) : tx(tx)
@@ -80,6 +95,55 @@ bool PartiallySignedTransaction::Merge(const PartiallySignedTransaction& psbt)
     // Prohibited to merge two PSBTs over different transactions
     if (tx->GetHash() != psbt.tx->GetHash()) {
         return false;
+    }
+
+    // Check if any input carries conflicting well-formed MARSPQ partial signatures for
+    // the same (param_set_id || pubkey); if so, verify against the transaction sighash
+    // so a corrupted/forged partial sig in the first PSBT cannot shadow a valid one (L8).
+    bool has_pq_sig_conflict = false;
+    for (unsigned int i = 0; i < inputs.size() && !has_pq_sig_conflict; ++i) {
+        for (const auto& inc : psbt.inputs[i].m_proprietary) {
+            if (inc.identifier != MarsPQIdentifier() || inc.subtype != PSBT_MARSPQ_IN_PARTIAL_SIG) continue;
+            const auto it = inputs[i].m_proprietary.find(inc);
+            if (it != inputs[i].m_proprietary.end() && it->value != inc.value &&
+                IsWellFormedMarsPQPartialSig(*it) && IsWellFormedMarsPQPartialSig(inc)) {
+                has_pq_sig_conflict = true;
+                break;
+            }
+        }
+    }
+    if (has_pq_sig_conflict && tx.has_value()) {
+        std::vector<CTxOut> spent_outputs(inputs.size());
+        bool have_all_utxos = true;
+        for (unsigned int i = 0; i < inputs.size(); ++i) {
+            CTxOut utxo;
+            if (!GetInputUTXO(utxo, i) && !psbt.GetInputUTXO(utxo, i)) {
+                have_all_utxos = false;
+                break;
+            }
+            spent_outputs[i] = std::move(utxo);
+        }
+        if (have_all_utxos) {
+            PrecomputedTransactionData txdata;
+            txdata.Init(*tx, std::move(spent_outputs), /*force=*/true);
+            for (unsigned int i = 0; i < inputs.size(); ++i) {
+                for (const auto& inc : psbt.inputs[i].m_proprietary) {
+                    std::vector<unsigned char> keydata;
+                    if (!IsWellFormedMarsPQPartialSig(inc, &keydata)) continue;
+                    const auto it = inputs[i].m_proprietary.find(inc);
+                    if (it == inputs[i].m_proprietary.end() || it->value == inc.value) continue;
+                    if (!IsWellFormedMarsPQPartialSig(*it)) continue;
+                    const uint8_t param_id = keydata[0];
+                    const Span<const unsigned char> pubkey = Span<const unsigned char>{keydata}.subspan(1);
+                    const MutableTransactionSignatureChecker checker(&*tx, i, txdata.m_spent_outputs[i].nValue, txdata, MissingDataBehavior::FAIL);
+                    if (!checker.CheckPQSignature(it->value, param_id, pubkey) &&
+                        checker.CheckPQSignature(inc.value, param_id, pubkey)) {
+                        inputs[i].m_proprietary.erase(it);
+                        inputs[i].m_proprietary.insert(inc);
+                    }
+                }
+            }
+        }
     }
 
     for (unsigned int i = 0; i < inputs.size(); ++i) {
@@ -309,7 +373,20 @@ void PSBTInput::Merge(const PSBTInput& input)
     hash256_preimages.insert(input.hash256_preimages.begin(), input.hash256_preimages.end());
     hd_keypaths.insert(input.hd_keypaths.begin(), input.hd_keypaths.end());
     unknown.insert(input.unknown.begin(), input.unknown.end());
-    m_proprietary.insert(input.m_proprietary.begin(), input.m_proprietary.end());
+    for (const auto& prop : input.m_proprietary) {
+        if (prop.identifier == MarsPQIdentifier() && prop.subtype == PSBT_MARSPQ_IN_PARTIAL_SIG) {
+            if (!IsWellFormedMarsPQPartialSig(prop)) continue;
+            const auto it = m_proprietary.find(prop);
+            if (it == m_proprietary.end()) {
+                m_proprietary.insert(prop);
+            } else if (!IsWellFormedMarsPQPartialSig(*it)) {
+                m_proprietary.erase(it);
+                m_proprietary.insert(prop);
+            }
+        } else {
+            m_proprietary.insert(prop);
+        }
+    }
     m_tap_script_sigs.insert(input.m_tap_script_sigs.begin(), input.m_tap_script_sigs.end());
     m_tap_scripts.insert(input.m_tap_scripts.begin(), input.m_tap_scripts.end());
     m_tap_bip32_paths.insert(input.m_tap_bip32_paths.begin(), input.m_tap_bip32_paths.end());

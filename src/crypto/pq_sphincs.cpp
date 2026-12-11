@@ -5,6 +5,10 @@
 #include <crypto/pq_sphincs.h>
 
 #include <crypto/slhdsa/slh_dsa.h>
+#include <support/cleanse.h>
+
+#include <algorithm>
+#include <array>
 
 namespace pq::sphincs {
 
@@ -88,17 +92,70 @@ bool SignMessageWithRandomness(const ParameterSet parameter_set, const Span<cons
                                           SigningContextData(), P2WPQH_SIGNING_CONTEXT.size(), private_key.data(),
                                           additional_randomness.empty() ? nullptr : additional_randomness.data(), params);
     if (signature_len != signature.size()) {
+        memory_cleanse(signature.data(), signature.size());
         error = "Failed to compute SLH-DSA signature";
+        return false;
+    }
+
+    // Self-verify before releasing signature (FIPS 205 fault-attack defense-in-depth, L7).
+    // A SLH-DSA secret key ends with its public key (PK.seed || PK.root).
+    const Span<const unsigned char> pk_in_sk = private_key.last(info->public_key_size);
+    if (slh_verify(message.data(), message.size(), signature.data(), signature.size(),
+                   SigningContextData(), P2WPQH_SIGNING_CONTEXT.size(), pk_in_sk.data(), params) != 1) {
+        memory_cleanse(signature.data(), signature.size());
+        error = "SLH-DSA signature self-verification failed";
         return false;
     }
 
     payload_out.assign(1, static_cast<unsigned char>(parameter_set));
     payload_out.insert(payload_out.end(), signature.begin(), signature.end());
+    memory_cleanse(signature.data(), signature.size());
 
     const std::string format_error = ValidateSignatureEncoding(payload_out);
     if (!format_error.empty()) {
+        memory_cleanse(payload_out.data(), payload_out.size());
         payload_out.clear();
         error = format_error;
+        return false;
+    }
+
+    error.clear();
+    return true;
+}
+
+bool SelfTest(std::string& error)
+{
+    // NIST ACVP SLH-DSA-SHA2-128s keyGen tgId 1 tcId 1 (L6 startup self-test).
+    // Exercises SHA-256, WOTS+, XMSS, and host endianness (plat_local.h).
+    static constexpr std::array<unsigned char, 16> sk_seed{
+        0xac, 0x37, 0x9f, 0x04, 0x7f, 0xaa, 0xb2, 0x00, 0x4f, 0x3a, 0xe3, 0x23, 0x50, 0xac, 0x9a, 0x3d};
+    static constexpr std::array<unsigned char, 16> sk_prf{
+        0x82, 0x9f, 0xff, 0x0a, 0xa5, 0x9e, 0x95, 0x6a, 0x87, 0xf3, 0x97, 0x1c, 0x4d, 0x58, 0xe7, 0x10};
+    static constexpr std::array<unsigned char, 16> pk_seed{
+        0x05, 0x66, 0xd2, 0x40, 0xcc, 0x51, 0x98, 0x34, 0x32, 0x2e, 0xaf, 0xbc, 0xc7, 0x3c, 0x79, 0xf5};
+    static constexpr std::array<unsigned char, 32> expected_pk{
+        0x05, 0x66, 0xd2, 0x40, 0xcc, 0x51, 0x98, 0x34, 0x32, 0x2e, 0xaf, 0xbc, 0xc7, 0x3c, 0x79, 0xf5,
+        0xa4, 0xb8, 0x4f, 0x02, 0xe8, 0xbf, 0x0c, 0xbd, 0x54, 0x01, 0x7b, 0x2d, 0x3c, 0x49, 0x4b, 0x57};
+
+    std::vector<unsigned char> pk, sk;
+    const bool kg_ok = GenerateKeypairFromSeeds(ParameterSet::SLH_DSA_SHA2_128S, sk_seed, sk_prf, pk_seed, pk, sk, error);
+    if (!sk.empty()) memory_cleanse(sk.data(), sk.size());
+    if (!kg_ok) {
+        error = "SLH-DSA self-test keygen failed: " + error;
+        return false;
+    }
+    if (pk.size() != expected_pk.size() || !std::equal(pk.begin(), pk.end(), expected_pk.begin())) {
+        error = "SLH-DSA self-test KAT public key mismatch (check endianness/build)";
+        return false;
+    }
+
+    // Fail-closed verification check on an all-zero signature payload.
+    static constexpr std::array<unsigned char, 32> msg{};
+    std::vector<unsigned char> bogus_payload(1 + SPHINCS_SIGNATURE_SIZE_SHA2_128S, 0x00);
+    bogus_payload[0] = static_cast<unsigned char>(ParameterSet::SLH_DSA_SHA2_128S);
+    std::string verify_err;
+    if (VerifyMessage(ParameterSet::SLH_DSA_SHA2_128S, pk, msg, bogus_payload, verify_err)) {
+        error = "SLH-DSA self-test accepted an invalid all-zero signature";
         return false;
     }
 

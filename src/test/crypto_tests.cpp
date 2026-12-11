@@ -1461,6 +1461,18 @@ BOOST_AUTO_TEST_CASE(pq_slh_dsa_signing_context)
     retired[0] = 0x00;
     BOOST_CHECK(!pq::sphincs::VerifyMessage(ParameterSet::SLH_DSA_SHA2_128S, pub, msg, retired, error));
     BOOST_CHECK_EQUAL(error, "Unsupported SPHINCS+ parameter set");
+
+    // L6: Startup self-test KAT passes cleanly.
+    std::string selftest_err;
+    BOOST_CHECK_MESSAGE(pq::sphincs::SelfTest(selftest_err), selftest_err);
+
+    // L7: SignMessageWithRandomness self-verifies before release, rejecting a corrupted PK.root in sk.
+    std::vector<unsigned char> bad_priv{priv};
+    bad_priv.back() ^= 0x01;
+    std::vector<unsigned char> rejected_sig;
+    BOOST_CHECK(!pq::sphincs::SignMessageWithRandomness(ParameterSet::SLH_DSA_SHA2_128S, bad_priv, msg, {}, rejected_sig, error));
+    BOOST_CHECK(rejected_sig.empty());
+    BOOST_CHECK_EQUAL(error, "SLH-DSA signature self-verification failed");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

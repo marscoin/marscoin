@@ -173,6 +173,7 @@ static RPCHelpMan getquantummigrationstatus()
                         {RPCResult::Type::STR, "walletname", "the wallet name"},
                         {RPCResult::Type::BOOL, "migration_enabled", "whether P2WPQH witness v2 consensus is active at tip"},
                         {RPCResult::Type::BOOL, "is_descriptor_wallet", "whether this wallet supports wpq() HD descriptors"},
+                        {RPCResult::Type::BOOL, "has_pq_descriptors", "whether this wallet already holds active external and internal wpq() descriptors"},
                         {RPCResult::Type::STR, "phase", "\"inactive\", \"active\", or \"migrated\""},
                         {RPCResult::Type::NUM, "txcount", "wallet transaction count"},
                         {RPCResult::Type::OBJ, "balances", "balance snapshot", {
@@ -217,6 +218,7 @@ static RPCHelpMan getquantummigrationstatus()
     result.pushKV("walletname", st.wallet_name);
     result.pushKV("migration_enabled", st.migration_enabled);
     result.pushKV("is_descriptor_wallet", st.is_descriptor_wallet);
+    result.pushKV("has_pq_descriptors", st.has_pq_descriptors);
     result.pushKV("phase", st.phase);
     result.pushKV("txcount", st.tx_count);
     result.pushKV("balances", std::move(balances));
@@ -262,6 +264,8 @@ static RPCHelpMan migratetopq()
                         {RPCResult::Type::STR_AMOUNT, "total_fee", "estimated (dry_run) or actual total fee"},
                         {RPCResult::Type::STR_AMOUNT, "total_output_value", "total value arriving in P2WPQH outputs"},
                         {RPCResult::Type::NUM, "estimated_signing_seconds", "rough signing time estimate (~0.01s/legacy input)"},
+                        {RPCResult::Type::BOOL, "created_new_pq_root", "true if this call generated fresh random wpq() descriptors that require a new wallet backup"},
+                        {RPCResult::Type::STR, "backup_warning", /*optional=*/true, "present when a new PQ root will be or was created; earlier wallet backups do not contain these keys"},
                         {RPCResult::Type::ARR, "batches", "per-batch details", {
                             {RPCResult::Type::OBJ, "", "", {
                                 {RPCResult::Type::STR, "exposure_class", "\"exposed\", \"hashed\", or \"mixed\""},
@@ -346,6 +350,10 @@ static RPCHelpMan migratetopq()
     res.pushKV("total_fee", ValueFromAmount(mr.total_fee));
     res.pushKV("total_output_value", ValueFromAmount(mr.total_output_value));
     res.pushKV("estimated_signing_seconds", mr.estimated_signing_seconds);
+    res.pushKV("created_new_pq_root", mr.created_new_pq_root);
+    if (!mr.backup_warning.empty()) {
+        res.pushKV("backup_warning", mr.backup_warning);
+    }
     res.pushKV("batches", std::move(batches_arr));
     return res;
 },

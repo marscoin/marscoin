@@ -1447,9 +1447,11 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         }
     }
 
+    // Keep PQ change forced when spending P2WPQH inputs unless the caller pinned a
+    // per-transaction change type or destination; a wallet-wide legacy -changetype
+    // flag must not silently downgrade PQ change back to ECDSA (L8).
     const bool allow_pq_change_upgrade{
         !coin_control.m_change_type.has_value() &&
-        !wallet.m_default_change_type.has_value() &&
         std::holds_alternative<CNoDestination>(coin_control.destChange)};
 
     auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign, allow_pq_change_upgrade);

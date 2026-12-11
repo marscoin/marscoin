@@ -2209,10 +2209,21 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         pq_active = IsPQActive();
     }
     // Where consensus doesn't enforce witness v2, a signature would not protect
-    // the coin, so no ScriptPubKeyMan gets to sign one.
+    // witness v2 inputs AND paying to a witness v2 output would create an
+    // anyone-can-spend output (M2), so refuse to sign either before H_pq.
     std::map<COutPoint, Coin> spk_man_coins{coins};
     std::set<unsigned int> inactive_pq_inputs;
     if (!pq_active) {
+        for (const CTxOut& txout : tx.vout) {
+            int witness_version;
+            std::vector<unsigned char> witness_program;
+            if (txout.scriptPubKey.IsWitnessProgram(witness_version, witness_program) && witness_version == 2) {
+                for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+                    input_errors[i] = _("Cannot sign transaction paying to a post-quantum (witness v2) output: witness v2 spends are not enforced by consensus on this chain yet");
+                }
+                return false;
+            }
+        }
         for (unsigned int i = 0; i < tx.vin.size(); ++i) {
             const auto coin_it = spk_man_coins.find(tx.vin[i].prevout);
             if (coin_it == spk_man_coins.end()) continue;
@@ -2314,8 +2325,16 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
     const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
     const bool pq_active = IsPQActive();
 
-    // Refuse to sign any witness v2 (P2WPQH) input prior to H_pq activation (P3-H1).
+    // Refuse to sign any PSBT spending OR paying to a witness v2 (P2WPQH) output
+    // prior to H_pq activation (P3-H1 / M2).
     if (sign && !pq_active) {
+        for (const CTxOut& txout : psbtx.tx->vout) {
+            int wit_ver = 0;
+            std::vector<unsigned char> wit_prog;
+            if (txout.scriptPubKey.IsWitnessProgram(wit_ver, wit_prog) && wit_ver == 2) {
+                return PSBTError::UNSUPPORTED;
+            }
+        }
         for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
             CTxOut utxo;
             if (!psbtx.GetInputUTXO(utxo, i)) continue;
@@ -3852,7 +3871,16 @@ bool CWallet::WithEncryptionKey(std::function<bool (const CKeyingMaterial&)> cb)
 bool CWallet::IsPQActive() const
 {
     AssertLockHeld(cs_wallet);
-    return Params().GetConsensus().IsPQWitnessActive(m_last_block_processed_height + 1);
+    const Consensus::Params& cp = Params().GetConsensus();
+    if (Params().GetChainType() == ChainType::MAIN) {
+        // Require 6 confirmations past H_pq on mainnet so a shallow reorg
+        // across the activation boundary cannot turn a freshly broadcast
+        // mars1z... output into an anyone-can-spend output (L8).
+        constexpr int MAINNET_PQ_REORG_MARGIN{6};
+        return m_last_block_processed_height >= MAINNET_PQ_REORG_MARGIN &&
+               cp.IsPQWitnessActive(m_last_block_processed_height - MAINNET_PQ_REORG_MARGIN);
+    }
+    return cp.IsPQWitnessActive(m_last_block_processed_height + 1);
 }
 
 namespace {
@@ -4042,16 +4070,19 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const CExtKey& master_key)
         }
     }
 
-    // Post-quantum keys, on chains where P2WPQH is or will be enforced
-    if (Params().GetConsensus().nPQWitnessActivationHeight > 0) {
-        SetupPQDescriptorScriptPubKeyMans(batch);
+    // Post-quantum keys, on chains where P2WPQH is or will be enforced (or when
+    // rotating existing wpq() descriptors during EncryptWallet, M4).
+    if (Params().GetConsensus().nPQWitnessActivationHeight > 0 ||
+        GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) != nullptr ||
+        GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr) {
+        SetupPQDescriptorScriptPubKeyMans(batch, /*replace_existing=*/true);
     }
 
     // Ensure information is committed to disk
     if (!batch.TxnCommit()) throw std::runtime_error("Error: cannot commit db transaction for descriptors setup");
 }
 
-void CWallet::SetupPQDescriptorScriptPubKeyMans(WalletBatch& batch)
+void CWallet::SetupPQDescriptorScriptPubKeyMans(WalletBatch& batch, bool replace_existing)
 {
     AssertLockHeld(cs_wallet);
 
@@ -4064,8 +4095,10 @@ void CWallet::SetupPQDescriptorScriptPubKeyMans(WalletBatch& batch)
     const uint32_t coin_type{Params().GetChainType() == ChainType::MAIN ? pq::hd::COIN_TYPE_MAINNET : pq::hd::COIN_TYPE_TEST};
 
     for (bool internal : {false, true}) {
-        // Do not overwrite an already-active external or internal PQ descriptor (P3-L3).
-        if (GetScriptPubKeyMan(OutputType::BECH32_PQ, internal)) continue;
+        // When filling in missing descriptors, keep any already-active chain;
+        // when rotating (e.g. EncryptWallet, M4), install a fresh encrypted root
+        // while keeping the old SPKM inactive in m_spk_managers for signing.
+        if (!replace_existing && GetScriptPubKeyMan(OutputType::BECH32_PQ, internal)) continue;
         auto spk_manager = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(*this, m_keypool_size));
         if (IsCrypted()) {
             if (IsLocked()) {
@@ -4082,10 +4115,11 @@ void CWallet::SetupPQDescriptorScriptPubKeyMans(WalletBatch& batch)
     }
 }
 
-util::Result<void> CWallet::SetupMissingPQDescriptors()
+util::Result<void> CWallet::SetupMissingPQDescriptors(bool* created_out)
 {
     AssertLockHeld(cs_wallet);
 
+    if (created_out) *created_out = false;
     if (GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) &&
         GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true)) {
         return {};
@@ -4099,8 +4133,9 @@ util::Result<void> CWallet::SetupMissingPQDescriptors()
 
     WalletBatch batch(GetDatabase());
     if (!batch.TxnBegin()) return util::Error{_("Error: cannot create db transaction for descriptors setup")};
-    SetupPQDescriptorScriptPubKeyMans(batch);
+    SetupPQDescriptorScriptPubKeyMans(batch, /*replace_existing=*/false);
     if (!batch.TxnCommit()) throw std::runtime_error("Error: cannot commit db transaction for descriptors setup");
+    if (created_out) *created_out = true;
     WalletLogPrintf("Added post-quantum descriptors. Back up the wallet again: earlier backups don't contain them.\n");
     return {};
 }

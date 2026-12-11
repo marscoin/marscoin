@@ -180,6 +180,9 @@ inline std::string ValidateSignatureEncoding(const Span<const unsigned char> pay
 //! Verify a payload [id || signature] against P2WPQH_SIGNING_CONTEXT.
 bool VerifyMessage(ParameterSet parameter_set, Span<const unsigned char> public_key, Span<const unsigned char> message, Span<const unsigned char> payload, std::string& error);
 
+//! Run a fast deterministic FIPS 205 SLH-DSA-SHA2-128s startup self-test (ACVP KAT + fail-closed verify).
+bool SelfTest(std::string& error);
+
 /**
  * FIPS 205 slh_keygen_internal (Algorithm 18): derive a key pair from the
  * three n-byte seeds SK.seed, SK.prf and PK.seed. The same seeds always give

@@ -5,6 +5,7 @@
 #include <crypto/pq_sphincs.h>
 
 #include <random.h>
+#include <support/allocators/secure.h>
 #include <support/cleanse.h>
 
 #include <vector>
@@ -21,17 +22,18 @@ bool GenerateKeypair(const ParameterSet parameter_set, std::vector<unsigned char
         return false;
     }
 
-    // FIPS 205 slh_keygen (Algorithm 21) draws SK.seed, SK.prf and PK.seed.
-    std::vector<unsigned char> sk_seed(info->seed_size);
-    std::vector<unsigned char> sk_prf(info->seed_size);
+    // FIPS 205 slh_keygen (Algorithm 21) draws SK.seed, SK.prf and PK.seed in locked memory (L7).
+    using SecureBytes = std::vector<unsigned char, secure_allocator<unsigned char>>;
+    SecureBytes sk_seed(info->seed_size);
+    SecureBytes sk_prf(info->seed_size);
     std::vector<unsigned char> pk_seed(info->seed_size);
-    GetStrongRandBytes(sk_seed);
-    GetStrongRandBytes(sk_prf);
+    GetStrongRandBytes(Span<unsigned char>{sk_seed.data(), sk_seed.size()});
+    GetStrongRandBytes(Span<unsigned char>{sk_prf.data(), sk_prf.size()});
     GetStrongRandBytes(pk_seed);
-    const bool ok = GenerateKeypairFromSeeds(parameter_set, sk_seed, sk_prf, pk_seed, public_key, private_key, error);
-    memory_cleanse(sk_seed.data(), sk_seed.size());
-    memory_cleanse(sk_prf.data(), sk_prf.size());
-    return ok;
+    return GenerateKeypairFromSeeds(parameter_set,
+                                    Span<const unsigned char>{sk_seed.data(), sk_seed.size()},
+                                    Span<const unsigned char>{sk_prf.data(), sk_prf.size()},
+                                    pk_seed, public_key, private_key, error);
 }
 
 bool SignMessage(const ParameterSet parameter_set, const Span<const unsigned char> private_key, const Span<const unsigned char> message, std::vector<unsigned char>& payload_out, std::string& error)
@@ -43,13 +45,13 @@ bool SignMessage(const ParameterSet parameter_set, const Span<const unsigned cha
         return false;
     }
 
-    // Hedged signing: fresh opt_rand protects against fault and side-channel
-    // attacks on the deterministic variant.
-    std::vector<unsigned char> additional_randomness(info->seed_size);
-    GetStrongRandBytes(additional_randomness);
-    const bool ok = SignMessageWithRandomness(parameter_set, private_key, message, additional_randomness, payload_out, error);
-    memory_cleanse(additional_randomness.data(), additional_randomness.size());
-    return ok;
+    // Hedged signing: fresh opt_rand in locked memory protects against fault and
+    // side-channel attacks on the deterministic variant (L7).
+    std::vector<unsigned char, secure_allocator<unsigned char>> additional_randomness(info->seed_size);
+    GetStrongRandBytes(Span<unsigned char>{additional_randomness.data(), additional_randomness.size()});
+    return SignMessageWithRandomness(parameter_set, private_key, message,
+                                     Span<const unsigned char>{additional_randomness.data(), additional_randomness.size()},
+                                     payload_out, error);
 }
 
 } // namespace pq::sphincs
