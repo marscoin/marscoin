@@ -57,10 +57,11 @@ struct ABWLDiskState {
     SERIALIZE_METHODS(ABWLDiskState, obj) { READWRITE(obj.block_weight, obj.epsilon, obj.beta); }
 };
 
-/** Only blocks at or after ABWL activation carry state; mainnet writes none. */
+/** Only blocks at or after ABWL activation carry state (including out-of-order
+ *  blocks whose weight was recorded before their parent arrived, M9); mainnet writes none. */
 static bool HasABWLState(const CBlockIndex& index)
 {
-    return index.nABWL_epsilon != 0 || index.nABWL_beta != 0;
+    return index.nBlockWeight != 0 || index.nABWL_epsilon != 0 || index.nABWL_beta != 0;
 }
 // Keys used in previous version that might still be found in the DB:
 // BlockTreeDB::DB_TXINDEX_BLOCK{'T'};

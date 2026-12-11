@@ -496,7 +496,9 @@ public:
         consensus.SegwitHeight = 1;
         consensus.nPowTargetTimespan = 3.5 * 24 * 60 * 60;
         consensus.nPowTargetSpacing = 2.5 * 60;
+        consensus.nASERTAnchor = 1;
         consensus.nASERTHalfLife = 2 * 60 * 60;
+        consensus.nASERTSpacing = consensus.nPowTargetSpacing;
         consensus.fPowAlwaysAsert = true;
         consensus.fPowAllowMinDifficultyBlocks = false;
         consensus.enforce_BIP94 = false;

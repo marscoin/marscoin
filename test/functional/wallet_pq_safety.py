@@ -189,6 +189,15 @@ class WalletPQSafetyTest(BitcoinTestFramework):
 
         self.log.info("After unlocking, keys created before and after encryption sign")
         wallet.walletpassphrase(PASSPHRASE, 600)
+        if self.options.descriptors:
+            # M4: encryptwallet must rotate active wpq() descriptors to a fresh encrypted PQ root
+            # while keeping the pre-encryption descriptor inactive for spending prior funds.
+            active_wpq_descs = [d["desc"] for d in wallet.listdescriptors(True)["descriptors"] if d["desc"].startswith("wpq(") and d["active"]]
+            assert active_wpq_descs, "active wpq() descriptor missing after encryptwallet"
+            active_key = active_wpq_descs[0][len("wpq("):].split("/")[0]
+            active_data = [CHARSET.find(c) for c in active_key[active_key.rfind("1") + 1:]]
+            new_secret = bytes(convertbits(active_data[:-6], 5, 8, False))
+            assert new_secret != secret, "M4 regression: encryptwallet failed to rotate plaintext-era PQ HD root"
         new_key = wallet.getnewpqaddress()
         self.assert_signs(wallet, old_prevtx)
         self.assert_signs(wallet, self.pq_prevtx(new_key, 3))
@@ -213,7 +222,10 @@ class WalletPQSafetyTest(BitcoinTestFramework):
         assert_raises_rpc_error(-4, INACTIVE_SEND_ERROR, wallet1.walletcreatefundedpsbt, [], [{leg1: 1}], 0, {"changeAddress": pq_address})
         assert_raises_rpc_error(-4, "Cannot use bech32-pq change", wallet1.walletcreatefundedpsbt, [], [{leg1: 1}], 0, {"change_type": "bech32-pq"})
 
-        self.log.info("With PQ inactive, the wallet refuses to sign PQ inputs")
+        # H2: buildrescueplan must also fail closed before H_pq activation!
+        assert_raises_rpc_error(-4, "Rescue plan creation is disabled", wallet1.buildrescueplan, pq_address)
+
+        self.log.info("With PQ inactive, the wallet refuses to sign PQ inputs or transactions paying to PQ outputs")
         node0.createwallet("pqbackup")
         backup_key = node0.get_wallet_rpc("pqbackup").getnewpqaddress()
         backup_path = node0.datadir_path / "pqbackup.dat"
@@ -224,13 +236,24 @@ class WalletPQSafetyTest(BitcoinTestFramework):
         signed = restored.signrawtransactionwithwallet(self.spend_of(restored, prevtx), [prevtx])
         assert_equal(signed["complete"], False)
         assert INACTIVE_SIGN_ERROR in signed["errors"][0]["error"]
-        # P3-H1: walletprocesspsbt must also refuse to sign PQ inputs while PQ is inactive.
+        # M2: signrawtransactionwithwallet must refuse signing a legacy input paying to a witness v2 output pre-H_pq!
+        leg_info = wallet1.getaddressinfo(leg1)
+        leg_prevtx = {"txid": "55" * 32, "vout": 0, "scriptPubKey": leg_info["scriptPubKey"], "amount": Decimal("1")}
+        raw_pay_pq = wallet1.createrawtransaction([{"txid": leg_prevtx["txid"], "vout": 0}], {pq_address: Decimal("0.99")})
+        signed_pay_pq = wallet1.signrawtransactionwithwallet(raw_pay_pq, [leg_prevtx])
+        assert_equal(signed_pay_pq["complete"], False)
+        assert "paying to a post-quantum" in signed_pay_pq["errors"][0]["error"]
+        # P3-H1 / M2: walletprocesspsbt must refuse to sign PQ inputs AND PSBTs paying to PQ outputs pre-H_pq!
         psbt_inact = node1.createpsbt([{"txid": prevtx["txid"], "vout": prevtx["vout"]}], [{leg1: Decimal("0.99")}])
         from test_framework.psbt import PSBT, PSBT_IN_WITNESS_UTXO
         from test_framework.messages import CTxOut, COIN
         p = PSBT.from_base64(psbt_inact)
         p.i[0].map[PSBT_IN_WITNESS_UTXO] = CTxOut(COIN, bytes.fromhex(prevtx["scriptPubKey"])).serialize()
         assert_raises_rpc_error(-8, "Signer does not support PSBT", restored.walletprocesspsbt, p.to_base64(), True, "DEFAULT", True, False)
+        psbt_out_pq = node1.createpsbt([{"txid": leg_prevtx["txid"], "vout": 0}], [{pq_address: Decimal("0.99")}])
+        p_out = PSBT.from_base64(psbt_out_pq)
+        p_out.i[0].map[PSBT_IN_WITNESS_UTXO] = CTxOut(COIN, bytes.fromhex(leg_prevtx["scriptPubKey"])).serialize()
+        assert_raises_rpc_error(-8, "Signer does not support PSBT", wallet1.walletprocesspsbt, p_out.to_base64(), True, "DEFAULT", True, False)
 
 
 if __name__ == '__main__':

@@ -94,15 +94,6 @@ std::optional<uint256> HashWithRandomXPool(RandomXCachePool<NSlots>& pool, const
 }
 #endif
 
-static bool IsValidCompactTarget(unsigned int nBits, const Consensus::Params& params)
-{
-    bool fNegative;
-    bool fOverflow;
-    arith_uint256 bnTarget;
-    bnTarget.SetCompact(nBits, &fNegative, &fOverflow);
-    return !(fNegative || bnTarget == 0 || fOverflow || bnTarget > UintToArith256(params.powLimit));
-}
-
 struct Binary53 {
     uint64_t mantissa{0}; // Normalized: 2^52 <= mantissa < 2^53
     int exp{0};           // Exact value is mantissa * 2^exp
@@ -146,10 +137,12 @@ Binary53 RoundRatioToBinary53(const arith_uint256& num, const arith_uint256& den
     return Binary53{q.GetLow64(), shift + extra_pow2};
 }
 
-//! Pure-integer replacement for DarkGravityWave2's historical long-double/double
-//! timespan calculation (WO-011 / MQ-52). Eliminates the 9-block divergence observed
-//! when sizeof(long double) == 8 (arm64 macOS / Windows x64) vs 80-bit x86-64 Linux
-//! and 128-bit arm64 Linux; matches all 5,999 mainnet blocks 120000..125998 bit-for-bit.
+//! Pure-integer replacement for DarkGravityWave2's historical floating-point
+//! timespan calculation (WO-011 / MQ-52). Eliminates the 9-block cross-platform
+//! divergence between 64-bit long double (arm64 macOS / Windows x64) and 80-bit/128-bit
+//! long double (Linux); verified bit-identical across all 5,999 historical mainnet
+//! blocks 120000..125998 (below checkpoint 150000; synthetic edge inputs outside
+//! historical mainnet may differ from legacy x87 rounding by 1 ULP, L3).
 int64_t ComputeDGW2ActualTimespan(int64_t count_blocks, int64_t target_spacing,
                                   int64_t block_time_avg, int64_t block_time_sum2,
                                   int64_t block_time_count2)
@@ -631,6 +624,15 @@ uint256 GetRandomXSeedKey(const CBlockIndex& prev, const Consensus::Params& para
     const CBlockIndex* seed{prev.GetAncestor(RandomXSeedHeight(prev.nHeight + 1, params))};
     assert(seed);
     return seed->GetBlockHash();
+}
+
+bool IsValidCompactTarget(unsigned int nBits, const Consensus::Params& params)
+{
+    bool fNegative;
+    bool fOverflow;
+    arith_uint256 bnTarget;
+    bnTarget.SetCompact(nBits, &fNegative, &fOverflow);
+    return !(fNegative || bnTarget == 0 || fOverflow || bnTarget > UintToArith256(params.powLimit));
 }
 
 bool CheckProofOfWorkWithKey(const CPureBlockHeader& header, unsigned int nBits, const uint256& key, const Consensus::Params& params, PowHashCache cache)

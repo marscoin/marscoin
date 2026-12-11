@@ -19,6 +19,7 @@
 #include <common/args.h>
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <crypto/pq_sphincs.h>
 #include <deploymentstatus.h>
 #include <hash.h>
 #include <httprpc.h>
@@ -1113,6 +1114,11 @@ bool AppInitSanityChecks(const kernel::Context& kernel)
 
     if (!ECC_InitSanityCheck()) {
         return InitError(strprintf(_("Elliptic curve cryptography sanity check failure. %s is shutting down."), PACKAGE_NAME));
+    }
+
+    std::string pq_selftest_error;
+    if (!pq::sphincs::SelfTest(pq_selftest_error)) {
+        return InitError(strprintf(_("Post-quantum cryptography (SLH-DSA) sanity check failure (%s). %s is shutting down."), pq_selftest_error, PACKAGE_NAME));
     }
 
     // Probe the data directory lock to give an early error message, if possible

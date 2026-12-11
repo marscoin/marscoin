@@ -6,6 +6,7 @@
 #include <net_processing.h>
 
 #include <addrman.h>
+#include <auxpow.h>
 #include <banman.h>
 #include <blockencodings.h>
 #include <blockfilter.h>
@@ -29,6 +30,7 @@
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pow.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
@@ -2876,9 +2878,24 @@ bool PeerManagerImpl::TryLowWorkHeadersSync(Peer& peer, CNode& pfrom, const CBlo
     // before we'll store it)
     arith_uint256 minimum_chain_work = GetAntiDoSWorkThreshold();
 
+    const Consensus::Params& consensus = m_chainparams.GetConsensus();
+
     // Avoid DoS via low-difficulty-headers by only processing if the headers
     // are part of a chain with sufficient work.
     if (total_work < minimum_chain_work) {
+        // On RandomX chains already synced past key-binding (+ reorg margin), refuse
+        // low-work presync forks anchored below nRandomXKeyBindingHeight, where each
+        // header picks its own RandomX key and could otherwise trigger ~1,600 cache
+        // initialisations per replay without peer penalty (M7).
+        const int active_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
+        if (consensus.fPowUseRandomX &&
+            chain_start_header->nHeight < consensus.nRandomXKeyBindingHeight &&
+            active_height >= consensus.nRandomXKeyBindingHeight + 144) {
+            LogPrint(BCLog::NET, "Ignoring pre-key-binding RandomX low-work fork from peer=%d (start=%d, tip=%d)\n",
+                     pfrom.GetId(), chain_start_header->nHeight, active_height);
+            headers = {};
+            return true;
+        }
         // Only try to sync with this peer if their headers message was full;
         // otherwise they don't have more headers after this so no point in
         // trying to sync their too-little-work chain.
@@ -2893,7 +2910,7 @@ bool PeerManagerImpl::TryLowWorkHeadersSync(Peer& peer, CNode& pfrom, const CBlo
             // of headers is known, some header in this set must be new, so
             // advancing to the first unknown header would be a small effect.
             LOCK(peer.m_headers_sync_mutex);
-            peer.m_headers_sync.reset(new HeadersSyncState(peer.m_id, m_chainparams.GetConsensus(),
+            peer.m_headers_sync.reset(new HeadersSyncState(peer.m_id, consensus,
                 chain_start_header, minimum_chain_work));
 
             // Now a HeadersSyncState object for tracking this synchronization
@@ -2908,6 +2925,75 @@ bool PeerManagerImpl::TryLowWorkHeadersSync(Peer& peer, CNode& pfrom, const CBlo
         // so we want to prevent further processing of the headers in any case.
         headers = {};
         return true;
+    }
+
+    // On RandomX chains, HasValidProofOfWork() only validates compact target bounds
+    // because RandomX keys depend on height. When crossing minimum_chain_work relies
+    // on claimed work in `headers`, verify PoW for the entire batch BEFORE storing
+    // any header in the block index (checking the highest-work header first to reject
+    // forged-trailer attacks in a single hash, M8).
+    if (consensus.fPowUseRandomX && chain_start_header->nChainWork < minimum_chain_work && !headers.empty()) {
+        size_t max_work_idx = 0;
+        arith_uint256 max_work = GetBlockProof(CBlockIndex(headers[0]));
+        for (size_t i = 1; i < headers.size(); ++i) {
+            const arith_uint256 w = GetBlockProof(CBlockIndex(headers[i]));
+            if (w > max_work) {
+                max_work = w;
+                max_work_idx = i;
+            }
+        }
+        std::vector<size_t> order;
+        order.reserve(headers.size());
+        order.push_back(max_work_idx);
+        for (size_t i = 0; i < headers.size(); ++i) {
+            if (i != max_work_idx) order.push_back(i);
+        }
+        for (size_t idx : order) {
+            const int h = chain_start_header->nHeight + static_cast<int>(idx) + 1;
+            const CBlockHeader& hdr = headers[idx];
+            if (!IsValidCompactTarget(hdr.nBits, consensus)) {
+                Misbehaving(peer, "header with invalid proof of work");
+                headers = {};
+                return true;
+            }
+            if (consensus.IsRandomXKeyBound(h)) {
+                if (hdr.IsAuxpow() || hdr.auxpow) {
+                    Misbehaving(peer, "header with invalid proof of work");
+                    headers = {};
+                    return true;
+                }
+                const int seed_h = RandomXSeedHeight(h, consensus);
+                const uint256 key = (seed_h <= chain_start_header->nHeight)
+                    ? chain_start_header->GetAncestor(seed_h)->GetBlockHash()
+                    : headers[static_cast<size_t>(seed_h - chain_start_header->nHeight - 1)].GetHash();
+                const auto pow_hash = GetRandomXHash(hdr, key);
+                if (!pow_hash) {
+                    LogError("TryLowWorkHeadersSync: local RandomX hash evaluation failed at height=%d\n", h);
+                    headers = {};
+                    return true;
+                }
+                if (!CheckProofOfWork(*pow_hash, hdr.nBits, consensus)) {
+                    Misbehaving(peer, "header with invalid proof of work");
+                    headers = {};
+                    return true;
+                }
+            } else {
+                const CPureBlockHeader& pow_hdr = hdr.IsAuxpow() && hdr.auxpow
+                    ? static_cast<const CPureBlockHeader&>(hdr.auxpow->getParentBlock())
+                    : static_cast<const CPureBlockHeader&>(hdr);
+                const auto pow_hash = GetProofOfWorkHash(pow_hdr, consensus);
+                if (!pow_hash) {
+                    LogError("TryLowWorkHeadersSync: local RandomX hash evaluation failed at height=%d\n", h);
+                    headers = {};
+                    return true;
+                }
+                if (!CheckProofOfWork(hdr, consensus)) {
+                    Misbehaving(peer, "header with invalid proof of work");
+                    headers = {};
+                    return true;
+                }
+            }
+        }
     }
 
     return false;

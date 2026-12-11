@@ -118,15 +118,21 @@ Deterministic consensus functions (`libmarscoin_consensus`, no RNG dependency;
   from caller-supplied `n`-byte `SK.seed`, `SK.prf`, and `PK.seed`. Used by
   hash-only PQ HD key derivation (`src/crypto/pq_hd.{h,cpp}`).
 - **`SignMessageWithRandomness`**: FIPS 205 `slh_sign` with explicit `opt_rand`
-  (`n` bytes for hedged signing, or empty for deterministic signing), returning
-  `[param_set_id][signature]`.
+  (`n` bytes for hedged signing, or empty for deterministic signing), self-verifies
+  the produced signature against the public key suffix of `private_key` before
+  release (fault-attack defense-in-depth), cleanses temporary signature buffers,
+  and returns `[param_set_id][signature]`.
+- **`SelfTest`**: fast startup self-test invoked in `AppInitSanityChecks()` that
+  verifies NIST ACVP `SLH-DSA-SHA2-128s` `keyGen` KAT `tcId 1` and confirms
+  fail-closed rejection of an invalid signature.
 
 Common-library helpers using `GetStrongRandBytes`
 (`src/crypto/pq_sphincs_random.cpp`):
 
-- **`GenerateKeypair`**: generates a fresh random SLH-DSA keypair.
+- **`GenerateKeypair`**: generates a fresh random SLH-DSA keypair with secret
+  seeds (`SK.seed`, `SK.prf`) allocated in locked memory (`secure_allocator`).
 - **`SignMessage`**: performs hedged FIPS 205 signing with fresh `n`-byte
-  `opt_rand` (preferred for wallet signing).
+  `opt_rand` in locked memory (preferred for wallet signing).
 
 ## Known-Answer Tests, Fuzzing & CI Verification
 
@@ -135,7 +141,9 @@ NIST ACVP vectors for `SLH-DSA-SHA2-128s`
 6 `sigGen`) and P2WPQH integration tests are verified across:
 
 1. **Manifest verification:** `contrib/devtools/check-slhdsa-vendor.sh` checks
-   all `14` vendored files against `src/crypto/slhdsa/README.md`.
+   all `14` vendored files against its embedded SHA-256 manifest (matching
+   `src/crypto/slhdsa/README.md`) and fails if any unpinned extra file exists
+   in `src/crypto/slhdsa/`.
 2. **Standalone C KAT:** `contrib/devtools/slh-dsa-kat.sh` compiles only the
    vendored `slhdsa-c` files and checks all ACVP vectors (CI job
    `Linux PQ SLH-DSA KAT`).

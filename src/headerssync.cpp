@@ -188,6 +188,11 @@ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& curren
     // store headers, so it checks it here, remembering seed blocks as they go
     // by (doc/quantum-randomx-key-binding-v1.md).
     if (m_consensus_params.fPowUseRandomX) {
+        if (!IsValidCompactTarget(current.nBits, m_consensus_params)) {
+            invalid_pow = true;
+            LogPrint(BCLog::NET, "Initial headers sync aborted with peer=%d: invalid target at height=%i (presync phase)\n", m_id, next_height);
+            return false;
+        }
         bool pow_ok{false};
         if (m_consensus_params.IsRandomXKeyBound(next_height)) {
             const int seed_height{RandomXSeedHeight(next_height, m_consensus_params)};
@@ -197,9 +202,28 @@ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& curren
             } else if (const auto it{m_randomx_seeds.find(seed_height)}; it != m_randomx_seeds.end()) {
                 key = it->second;
             }
-            pow_ok = key && !current.IsAuxpow() && !current.auxpow &&
-                     CheckProofOfWorkWithKey(current, current.nBits, *key, m_consensus_params);
+            if (!key || current.IsAuxpow() || current.auxpow) {
+                invalid_pow = true;
+                LogPrint(BCLog::NET, "Initial headers sync aborted with peer=%d: invalid proof of work at height=%i (presync phase)\n", m_id, next_height);
+                return false;
+            }
+            const auto pow_hash = GetRandomXHash(current, *key);
+            if (!pow_hash) {
+                // Local RandomX allocation/init failure: abort presync without blaming peer (L9).
+                LogError("HeadersSyncState: local RandomX hash evaluation failed at height=%i\n", next_height);
+                return false;
+            }
+            pow_ok = CheckProofOfWork(*pow_hash, current.nBits, m_consensus_params);
         } else {
+            const CPureBlockHeader& pow_header = current.IsAuxpow() && current.auxpow
+                ? static_cast<const CPureBlockHeader&>(current.auxpow->getParentBlock())
+                : static_cast<const CPureBlockHeader&>(current);
+            const auto pow_hash = GetProofOfWorkHash(pow_header, m_consensus_params);
+            if (!pow_hash) {
+                // Local RandomX allocation/init failure: abort presync without blaming peer (L9).
+                LogError("HeadersSyncState: local RandomX hash evaluation failed at height=%i\n", next_height);
+                return false;
+            }
             pow_ok = CheckProofOfWork(current, m_consensus_params);
         }
         if (!pow_ok) {

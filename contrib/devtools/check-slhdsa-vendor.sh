@@ -31,4 +31,16 @@ else
     echo "$MANIFEST" | shasum -a 256 -c -
 fi
 
-echo "SLH-DSA vendor manifest verified (14 files)."
+# Reject any unpinned extra files in src/crypto/slhdsa/ (ignoring autotools build outputs, L10).
+EXPECTED_FILES=$(echo "$MANIFEST" | awk '{print $2}' | LC_ALL=C sort)
+ACTUAL_FILES=$(find . -maxdepth 1 -mindepth 1 \
+    ! -name '.deps' ! -name '.libs' ! -name '.dirstamp' \
+    ! -name '*.o' ! -name '*.lo' ! -name '*.la' \
+    | sed 's|^\./||' | LC_ALL=C sort)
+if [ "$EXPECTED_FILES" != "$ACTUAL_FILES" ]; then
+    echo "ERROR: Unexpected or missing files in src/crypto/slhdsa/:" >&2
+    diff -u <(printf '%s\n' "$EXPECTED_FILES") <(printf '%s\n' "$ACTUAL_FILES") >&2 || true
+    exit 1
+fi
+
+echo "SLH-DSA vendor manifest verified (14 files, no extra files)."

@@ -152,6 +152,27 @@ class FeaturePQMigrationTest(BitcoinTestFramework):
         assert_equal(plan_dust["tx_count"], 1)
         assert_equal(plan_dust["total_inputs"], 1)
         assert_equal(plan_dust["total_input_value"], Decimal("1.0"))
+        assert_equal(plan_dust["created_new_pq_root"], False)
+
+        # M3: Wallet created while H_pq=0 lacks wpq() descriptors; first migratetopq must
+        # report has_pq_descriptors=False, backup_warning on dry-run, and created_new_pq_root=True
+        # + backup_warning when sweeping live!
+        pre_pq_addr = wi.getnewaddress("pre_pq", "legacy")
+        pre_pq_bak = node_inactive.datadir_path / "pre_pq.dat"
+        wi.backupwallet(pre_pq_bak)
+        node.restorewallet("pre_pq_restored", pre_pq_bak)
+        wpre = node.get_wallet_rpc("pre_pq_restored")
+        wf.sendtoaddress(pre_pq_addr, Decimal("2.0"))
+        self.generatetoaddress(node, 1, miner_pq)
+        st_pre = wpre.getquantummigrationstatus()
+        assert_equal(st_pre["has_pq_descriptors"], False)
+        dry_pre = wpre.migratetopq("all", True)
+        assert_equal(dry_pre["created_new_pq_root"], False)
+        assert "backup_warning" in dry_pre
+        live_pre = wpre.migratetopq("all", False)
+        assert_equal(live_pre["created_new_pq_root"], True)
+        assert "backup_warning" in live_pre
+        assert_equal(wpre.getquantummigrationstatus()["has_pq_descriptors"], True)
 
         self.log.info("feature_pq_migration: ALL CHECKS PASSED")
 

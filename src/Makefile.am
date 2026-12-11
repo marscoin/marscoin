@@ -657,7 +657,7 @@ crypto_libmarscoin_crypto_arm_shani_la_SOURCES = crypto/sha256_arm_shani.cpp
 # FIPS 205 SLH-DSA (vendored slhdsa-c, see crypto/slhdsa/README.md), used for
 # P2WPQH signatures. Always built.
 crypto_libmarscoin_crypto_slhdsa_la_LDFLAGS = $(AM_LDFLAGS) -static
-crypto_libmarscoin_crypto_slhdsa_la_CFLAGS = $(PIE_FLAGS) $(SANITIZER_CFLAGS)
+crypto_libmarscoin_crypto_slhdsa_la_CFLAGS = -O2 $(PIE_FLAGS) $(HARDENED_CXXFLAGS) $(SANITIZER_CFLAGS)
 crypto_libmarscoin_crypto_slhdsa_la_CPPFLAGS = $(AM_CPPFLAGS)
 crypto_libmarscoin_crypto_slhdsa_la_SOURCES = \
   crypto/slhdsa/cbmc.h \

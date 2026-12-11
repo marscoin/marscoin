@@ -131,9 +131,9 @@ struct Params {
     bool fPowAlwaysAsert{false};
     int64_t nPowTargetSpacing;
     int64_t nPowTargetTimespan;
-    int64_t nASERTAnchor;
-    int64_t nASERTHalfLife;
-    int64_t nASERTSpacing;
+    int64_t nASERTAnchor{0};
+    int64_t nASERTHalfLife{0};
+    int64_t nASERTSpacing{0};
     std::chrono::seconds PowTargetSpacing() const
     {
         return std::chrono::seconds{nPowTargetSpacing};

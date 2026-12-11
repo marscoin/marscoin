@@ -22,7 +22,10 @@ Exercises:
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
+import struct
 from pathlib import Path
 
 from test_framework.address import key_to_p2pkh, byte_to_base58
@@ -66,6 +69,19 @@ def load_rescue_ref():
 def privkey_to_wif(secret32: bytes) -> str:
     # Regtest WIF prefix = 0xef (239) + compressed flag 0x01
     return byte_to_base58(secret32 + b"\x01", 239)
+
+
+def bip32_ckd_normal(key: bytes, chain_code: bytes, index: int) -> tuple[bytes, bytes]:
+    assert (index & HARDENED) == 0, "index must be unhardened"
+    ec = ECKey()
+    ec.set(key, True)
+    pub = ec.get_pubkey().get_bytes()
+    digest = hmac.new(chain_code, pub + struct.pack(">I", index), hashlib.sha512).digest()
+    secp_n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    il = int.from_bytes(digest[:32], "big")
+    child_k = (il + int.from_bytes(key, "big")) % secp_n
+    assert il < secp_n and child_k != 0
+    return child_k.to_bytes(32, "big"), digest[32:]
 
 
 def make_p2wpqh_script(fill: int) -> bytes:
@@ -151,15 +167,17 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         assert_equal(deps["rescue"], {"type": "buried", "active": True, "height": 1})
         assert_equal(deps["breakglass"], {"type": "buried", "active": False, "height": H_BG})
 
-        # Prepare deterministic BIP32 HD wallet for type 0x02 rescue: m/44h/2h -> {0h/0h, 0h/1h}
+        # Prepare deterministic BIP32 HD wallet for type 0x02 rescue:
+        # Canonical unique path (H4): m/44h/2h -> {0h/0/0, 0h/0/1} (strictly 1 hardened step at index 0).
         seed = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
         mk, mc = ref.bip32_master(seed)
         pk_p, pc_p = ref.bip32_ckd_hardened(mk, mc, 44 | HARDENED)
         node_k, node_c = ref.bip32_ckd_hardened(pk_p, pc_p, 2 | HARDENED)
         node_secret = node_k + node_c
         acct_k, acct_c = ref.bip32_ckd_hardened(node_k, node_c, 0 | HARDENED)
-        child0_k, _ = ref.bip32_ckd_hardened(acct_k, acct_c, 0 | HARDENED)
-        child1_k, _ = ref.bip32_ckd_hardened(acct_k, acct_c, 1 | HARDENED)
+        ext_k, ext_c = bip32_ckd_normal(acct_k, acct_c, 0)
+        child0_k, _ = bip32_ckd_normal(ext_k, ext_c, 0)
+        child1_k, _ = bip32_ckd_normal(ext_k, ext_c, 1)
 
         ec0 = ECKey(); ec0.set(child0_k, True)
         ec1 = ECKey(); ec1.set(child1_k, True)
@@ -224,20 +242,31 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         dest_pq2 = w_dest.getnewpqaddress()["address"]
         holder_plan = w_holder.buildrescueplan(dest_pq2, {"secret_type": "key", "fee_rates": [1, 3, 5]})
         assert_equal(holder_plan["version"], 1)
+        assert_equal(holder_plan["locked_inputs"], 2)
+        assert_equal(len(w_holder.listlockunspent()), 2)
         assert_equal(len(holder_plan["plans"]), 2)
         for hp_entry in holder_plan["plans"]:
             assert_equal(len(hp_entry["variants"]), 3)
             assert_equal(hp_entry["variants"][1]["complete"], True)
+            assert_equal(len(bytes.fromhex(hp_entry["mrc_script_hex"])), 103)
+        # H3: Because buildrescueplan persistently locked all plan inputs, postrescuecommitment
+        # on w_holder (which has no other unlocked funds) MUST fail instead of destroying the plan!
+        hp0 = holder_plan["plans"][0]
+        assert_raises_rpc_error(-6, "Insufficient funds", w_holder.postrescuecommitment, hp0["aid"], hp0["sdp"], hp0["reveal_set_root"])
+        # L8: Excessive burn_amount safety cap rejected cleanly
+        assert_raises_rpc_error(-8, "safety cap", w.postrescuecommitment, hp0["aid"], hp0["sdp"], hp0["reveal_set_root"], 50.0)
         # Must REFUSE broadcastrescuereveal before H_BG (protects secret X from early leak!)
         assert_raises_rpc_error(-4, "before break-glass", w_holder.broadcastrescuereveal, holder_plan, 1)
 
-        # P2-4: Before H_BG is active, a >256B OP_RETURN starting with "MRR\x01" must NOT bypass datacarrier limits!
-        fake_mrr_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
-        fake_mrr_tx.vout.append(CTxOut(0, ref.build_mrr_script(b"MRR\x01" + b"\x33" * 300)))
-        fake_mrr_hex = sign_with_wif(node, fake_mrr_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
-        acc_fake_mrr = node.testmempoolaccept([fake_mrr_hex])[0]
-        assert_equal(acc_fake_mrr["allowed"], False)
-        assert_equal(acc_fake_mrr["reject-reason"], "scriptpubkey")
+        # P2-4 / L1: Before H_BG is active, BOTH small and >256B "MRR\x01" OP_RETURNs must be rejected
+        # by mempool policy so users cannot accidentally leak rescue secret X early!
+        for fake_payload in (b"MRR\x01\x00", b"MRR\x01" + b"\x33" * 300):
+            fake_mrr_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
+            fake_mrr_tx.vout.append(CTxOut(0, ref.build_mrr_script(fake_payload)))
+            fake_mrr_hex = sign_with_wif(node, fake_mrr_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
+            acc_fake_mrr = node.testmempoolaccept([fake_mrr_hex])[0]
+            assert_equal(acc_fake_mrr["allowed"], False)
+            assert_equal(acc_fake_mrr["reject-reason"], "rescue-reveal-inactive")
 
         # Build 2-tx batch reveal set for type 0x02 + a 3rd dummy leaf for depth-2 proof
         rev_tx0 = make_p2pkh_spend(txid0, vout0, fund_val - 20_000, pq_dest_spk)
@@ -251,7 +280,13 @@ class FeaturePQRescueTest(BitcoinTestFramework):
 
         aid_02 = ref.compute_aid(ref.SECRET_BIP32_NODE, node_secret)
         sdp_02 = ref.compute_sdp(ref.SECRET_BIP32_NODE, node_secret, root_02)
-        sdp_attacker = ref.compute_sdp(ref.SECRET_BIP32_NODE, node_secret, b"\xff" * 32)
+        root_attacker = b"\xff" * 32
+        sdp_attacker = ref.compute_sdp(ref.SECRET_BIP32_NODE, node_secret, root_attacker)
+        # H1: Blind squatter does NOT know node_secret so its SDP is random junk
+        squat_sdp_early = bytes.fromhex("12" * 32)
+        squat_root_early = bytes.fromhex("34" * 32)
+        squat_sdp_sameblk = bytes.fromhex("56" * 32)
+        squat_root_sameblk = bytes.fromhex("78" * 32)
 
         # Single-tx reveal set for type 0x01 solo key
         rev_solo = make_p2pkh_spend(txid_s, vout_s, fund_val - 20_000, pq_dest_spk)
@@ -259,33 +294,42 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         aid_01 = ref.compute_aid(ref.SECRET_KEY, pub_solo)
         sdp_01 = ref.compute_sdp(ref.SECRET_KEY, pub_solo, d_solo)
 
-        # Post a BATCHED aggregator transaction carrying 3 MRC v1 outputs (must bypass multi-op-return!)
+        # H1: Squatter posts an EARLIER-block junk commitment for aid_02 at height 107!
+        w.postrescuecommitment(aid_02.hex(), squat_sdp_early.hex(), squat_root_early.hex())
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 107
+
+        # Post a BATCHED aggregator transaction carrying 4 MRC v1 outputs (must bypass multi-op-return!),
+        # with a SAME-BLOCK lower-vout junk squatter for aid_02 BEFORE the owner's authentic commitment!
         dummy_aid = bytes.fromhex("99" * 32)
         dummy_sdp = bytes.fromhex("88" * 32)
+        dummy_root = bytes.fromhex("66" * 32)
         utxo = next(u for u in w.listunspent() if u["amount"] >= 5)
         agg = CTransaction()
         agg.version = 2
         agg.vin = [CTxIn(COutPoint(int(utxo["txid"], 16), utxo["vout"]), b"", 0xFFFFFFFE)]
         agg.vout = [
-            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_02)),
-            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_01, sdp_01)),
-            CTxOut(COMMIT_BURN, ref.build_commitment_script(dummy_aid, dummy_sdp)),
-            CTxOut(int(round(float(utxo["amount"]) * COIN)) - 3 * COMMIT_BURN - 50_000, pq_dest_spk),
+            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, squat_sdp_sameblk, squat_root_sameblk)),
+            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_02, root_02)),
+            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_01, sdp_01, d_solo)),
+            CTxOut(COMMIT_BURN, ref.build_commitment_script(dummy_aid, dummy_sdp, dummy_root)),
+            CTxOut(int(round(float(utxo["amount"]) * COIN)) - 4 * COMMIT_BURN - 50_000, pq_dest_spk),
         ]
         agg_signed = w.signrawtransactionwithwallet(agg.serialize().hex())
         assert agg_signed["complete"]
-        node.sendrawtransaction(agg_signed["hex"], 0.10, 0.05)
-        commit_blk = self.generatetoaddress(node, 1, pq_miner_addr)[0]  # height 107
+        node.sendrawtransaction(agg_signed["hex"], 0.10, 0.06)
+        commit_blk = self.generatetoaddress(node, 1, pq_miner_addr)[0]  # height 108
         commit_height = node.getblockcount()
-        assert_equal(commit_height, 107)
+        assert_equal(commit_height, 108)
 
-        # Verify getrescuecommitment RPC
+        # Verify getrescuecommitment RPC stores ALL 3 commitments (early junk + same-block junk + authentic)
         info = node.getrescuecommitment(aid_02.hex())
         assert_equal(info["found"], True)
         assert_equal(info["consumed"], False)
-        assert_equal(info["active"]["height"], commit_height)
-        assert_equal(info["active"]["sdp"], sdp_02.hex())
-        assert_equal(info["active"]["maturity_height"], commit_height + D_DELAY)
+        assert_equal(len(info["commitments"]), 3)
+        assert_equal(info["commitments"][2]["height"], commit_height)
+        assert_equal(info["commitments"][2]["sdp"], sdp_02.hex())
+        assert_equal(info["commitments"][2]["root"], root_02.hex())
+        assert_equal(info["active"]["maturity_height"], 107 + D_DELAY)
         assert_equal(info["active"]["expiry_height"], H_BG + E_LIFE)
 
         # Under-burned MRC output must NOT be indexed
@@ -295,34 +339,34 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         ub_tx.version = 2
         ub_tx.vin = [CTxIn(COutPoint(int(utxo2["txid"], 16), utxo2["vout"]), b"", 0xFFFFFFFE)]
         ub_tx.vout = [
-            CTxOut(COMMIT_BURN - 1, ref.build_commitment_script(ub_aid, dummy_sdp)),
+            CTxOut(COMMIT_BURN - 1, ref.build_commitment_script(ub_aid, dummy_sdp, dummy_root)),
             CTxOut(int(round(float(utxo2["amount"]) * COIN)) - COMMIT_BURN - 50_000, pq_dest_spk),
         ]
         ub_signed = w.signrawtransactionwithwallet(ub_tx.serialize().hex())
         node.sendrawtransaction(ub_signed["hex"], 0.10, 0.02)
-        self.generatetoaddress(node, 1, pq_miner_addr)  # height 108
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 109
         assert_equal(node.getrescuecommitment(ub_aid.hex())["found"], False)
 
-        # Test reorg unwind + replay across commit block (107)
+        # Test reorg unwind + replay across commit block (108)
         node.invalidateblock(commit_blk)
-        assert_equal(node.getrescuecommitment(aid_02.hex())["found"], False)
+        assert_equal(len(node.getrescuecommitment(aid_02.hex())["commitments"]), 1)
         node.reconsiderblock(commit_blk)
-        assert_equal(node.getrescuecommitment(aid_02.hex())["found"], True)
-        assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
+        assert_equal(len(node.getrescuecommitment(aid_02.hex())["commitments"]), 3)
+        assert_equal(node.getrescuecommitment(aid_02.hex())["commitments"][2]["sdp"], sdp_02.hex())
 
-        # Test persistence across graceful restart (flushes CoinsDB + BlockIndexDB at height 108)
+        # Test persistence across graceful restart (flushes CoinsDB + BlockIndexDB at height 109)
         self.restart_node(0, self.extra_args[0])
-        assert_equal(node.getblockcount(), 108)
-        assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
+        assert_equal(node.getblockcount(), 109)
+        assert_equal(node.getrescuecommitment(aid_02.hex())["commitments"][2]["sdp"], sdp_02.hex())
 
-        # Test crash recovery (SIGKILL after an unflushed block so RescueDB tip 109 is ahead of
-        # on-disk BlockIndexDB/CoinsDB at 108; SyncRescueDB must unwind via prev_block_hash, P0-H2/P1-H1).
-        self.generatetoaddress(node, 1, pq_miner_addr)  # height 109 in RAM + RescueDB only
+        # Test crash recovery (SIGKILL after an unflushed block so RescueDB tip 110 is ahead of
+        # on-disk BlockIndexDB/CoinsDB at 109; SyncRescueDB must unwind via prev_block_hash, P0-H2/P1-H1).
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 110 in RAM + RescueDB only
         node.process.kill()
         node.wait_until_stopped(expected_ret_code=-9)
         self.start_node(0, self.extra_args[0])
-        assert_equal(node.getblockcount(), 108)
-        assert_equal(node.getrescuecommitment(aid_02.hex())["active"]["sdp"], sdp_02.hex())
+        assert_equal(node.getblockcount(), 109)
+        assert_equal(node.getrescuecommitment(aid_02.hex())["commitments"][2]["sdp"], sdp_02.hex())
 
         node.loadwallet("rescue_w")
         node.loadwallet("rescue_holder")
@@ -330,21 +374,22 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         w = node.get_wallet_rpc("rescue_w")
         w_holder = node.get_wallet_rpc("rescue_holder")
         w_dest = node.get_wallet_rpc("rescue_rpc_dest")
+        # H3: Persistent coin locks survive crash/restart!
+        assert_equal(len(w_holder.listlockunspent()), 2)
 
-        # Attacker posts a LATER front-run commitment for aid_02 at height 109
+        # Attacker with secret posts a LATER commitment for aid_02 at height 110
         utxo3 = next(u for u in w.listunspent() if u["amount"] >= 5)
         fr_tx = CTransaction()
         fr_tx.version = 2
         fr_tx.vin = [CTxIn(COutPoint(int(utxo3["txid"], 16), utxo3["vout"]), b"", 0xFFFFFFFE)]
         fr_tx.vout = [
-            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_attacker)),
+            CTxOut(COMMIT_BURN, ref.build_commitment_script(aid_02, sdp_attacker, root_attacker)),
             CTxOut(int(round(float(utxo3["amount"]) * COIN)) - COMMIT_BURN - 50_000, pq_dest_spk),
         ]
         node.sendrawtransaction(w.signrawtransactionwithwallet(fr_tx.serialize().hex())["hex"], 0.10, 0.02)
-        self.generatetoaddress(node, 1, pq_miner_addr)  # height 109
+        self.generatetoaddress(node, 1, pq_miner_addr)  # height 110
         info = node.getrescuecommitment(aid_02.hex())
-        assert_equal(len(info["commitments"]), 2)
-        assert_equal(info["active"]["sdp"], sdp_02.hex())  # earliest commitment wins!
+        assert_equal(len(info["commitments"]), 4)
 
         # Advance to height 117 (next block = 118 == H_BG - L/10: mempool cutoff!)
         self.generatetoaddress(node, 117 - node.getblockcount(), pq_miner_addr)
@@ -352,11 +397,11 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         cut_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
         cut_hex = sign_with_wif(node, cut_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
         assert_raises_rpc_error(-26, "breakglass-mempool-cutoff", node.sendrawtransaction, cut_hex)
-        # P1-M3 / P2-4: Adding a stub MRR OP_RETURN during cutoff must NOT bypass cutoff!
+        # P1-M3 / P2-4 / L1: Adding a stub MRR OP_RETURN during cutoff must NOT bypass cutoff!
         cut_mrr_tx = make_p2pkh_spend(txid_c, vout_c, fund_val - 20_000, pq_dest_spk)
         cut_mrr_tx.vout.append(CTxOut(0, ref.build_mrr_script(b"MRR\x01\x00")))
         cut_mrr_hex = sign_with_wif(node, cut_mrr_tx, txid_c, vout_c, spk_cut, fund_val, privkey_to_wif(cut_k))
-        assert_raises_rpc_error(-26, "breakglass-mempool-cutoff", node.sendrawtransaction, cut_mrr_hex)
+        assert_raises_rpc_error(-26, "rescue-reveal-inactive", node.sendrawtransaction, cut_mrr_hex)
 
         # Pure PQ spends remain unaffected during cutoff
         w.sendtoaddress(pq_dest_addr, 0.5)
@@ -393,13 +438,41 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         rev_solo_hex = sign_with_wif(node, rev_solo_full, txid_s, vout_s, spk_solo, fund_val, privkey_to_wif(solo_k))
         assert_raises_rpc_error(-26, "bad-txns-rescue-key-grace", node.sendrawtransaction, rev_solo_hex)
 
-        # Type 0x02 rescue succeeds DURING grace period with >256B MRR OP_RETURN (relayed via mempool!)
+        # H4: Type 0x02 with >1 hardened step is rejected BOTH by IsStandardTx (>256B MRR
+        # fails DecodeRevealPayload so it gets no datacarrier exemption -> "scriptpubkey")
+        # AND by ValidateBreakGlassTx (<=256B MRR -> "bad-txns-rescue-payload-malformed")!
+        cl0_bad_h4_large = {
+            "type": ref.SECRET_BIP32_NODE,
+            "secret_hex": node_secret.hex(),
+            "merkle_proof_hex": [h.hex() for h in proofs_02[d0]],
+            "input_indices": [0],
+            "paths": [[0 | HARDENED, 0 | HARDENED, 0]],
+        }
+        rev_bad_h4_large = CTransaction(rev_tx0)
+        rev_bad_h4_large.vout.append(CTxOut(0, ref.build_mrr_script(ref.encode_mrr_payload([cl0_bad_h4_large]))))
+        rev_bad_h4_large_hex = sign_with_wif(node, rev_bad_h4_large, txid0, vout0, spk0, fund_val, privkey_to_wif(child0_k))
+        assert_raises_rpc_error(-26, "scriptpubkey", node.sendrawtransaction, rev_bad_h4_large_hex)
+
+        cl0_bad_h4_small = {
+            "type": ref.SECRET_BIP32_NODE,
+            "secret_hex": node_secret.hex(),
+            "merkle_proof_hex": [],
+            "input_indices": [0],
+            "paths": [[0 | HARDENED, 0 | HARDENED, 0]],
+        }
+        rev_bad_h4_small = CTransaction(rev_tx0)
+        rev_bad_h4_small.vout.append(CTxOut(0, ref.build_mrr_script(ref.encode_mrr_payload([cl0_bad_h4_small]))))
+        rev_bad_h4_small_hex = sign_with_wif(node, rev_bad_h4_small, txid0, vout0, spk0, fund_val, privkey_to_wif(child0_k))
+        assert_raises_rpc_error(-26, "bad-txns-rescue-mrr-payload", node.sendrawtransaction, rev_bad_h4_small_hex)
+
+        # H1 + H4: Type 0x02 rescue succeeds DURING grace period with >256B MRR OP_RETURN,
+        # cleanly skipping BOTH the earlier-block AND same-block lower-vout blind squatter commitments!
         cl0 = {
             "type": ref.SECRET_BIP32_NODE,
             "secret_hex": node_secret.hex(),
             "merkle_proof_hex": [h.hex() for h in proofs_02[d0]],
             "input_indices": [0],
-            "paths": [[0 | HARDENED, 0 | HARDENED]],
+            "paths": [[0 | HARDENED, 0, 0]],
         }
         mrr0_spk = ref.build_mrr_script(ref.encode_mrr_payload([cl0]))
         assert len(mrr0_spk) > 256, f"expected >256B MRR script, got {len(mrr0_spk)}"
@@ -420,7 +493,7 @@ class FeaturePQRescueTest(BitcoinTestFramework):
             "secret_hex": node_secret.hex(),
             "merkle_proof_hex": [h.hex() for h in proofs_02[d1]],
             "input_indices": [0],
-            "paths": [[0 | HARDENED, 1 | HARDENED]],
+            "paths": [[0 | HARDENED, 0, 1]],
         }
         rev_tx1_full = CTransaction(rev_tx1)
         rev_tx1_full.vout.append(CTxOut(0, ref.build_mrr_script(ref.encode_mrr_payload([cl1]))))
@@ -449,9 +522,11 @@ class FeaturePQRescueTest(BitcoinTestFramework):
 
         # --- WO-015 wallet RPCs: postrescuecommitment, broadcastrescuereveal (P2PKH + P2WSH), same-seed 0x03 refusal ---
         for hp in holder_plan["plans"]:
-            pc = w.postrescuecommitment(hp["aid"], hp["sdp"])
+            pc = w.postrescuecommitment(hp["aid"], hp["sdp"], hp["reveal_set_root"])
             assert_equal(pc["aid"], hp["aid"])
             assert_equal(pc["sdp"], hp["sdp"])
+            assert_equal(pc["root"], hp["reveal_set_root"])
+            assert_equal(len(bytes.fromhex(pc["script_pubkey_hex"])), 103)
         self.generatetoaddress(node, 1, pq_miner_addr)
         for hp in holder_plan["plans"]:
             assert_equal(node.getrescuecommitment(hp["aid"])["found"], True)
@@ -480,7 +555,8 @@ class FeaturePQRescueTest(BitcoinTestFramework):
             assert_equal(node.getrescuecommitment(hp["aid"])["consumed"], True)
         assert w_dest.getbalance() > 4.49
 
-        # Verify buildrescueplan strictly refuses type 0x03 paying to an address derived from the SAME seed!
+        # Verify buildrescueplan strictly refuses type 0x03 paying to an address derived from the SAME seed
+        # (even when acknowledge_seed_reveal=True), AND refuses without acknowledge_seed_reveal=True (M1)!
         # Vector from src/test/data/pq_hd_vectors.json: seed 0001..0f -> m/107h/0h/0h/0h program
         from test_framework.segwit_addr import encode_segwit_address
         same_seed = "000102030405060708090a0b0c0d0e0f"
@@ -488,24 +564,32 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         same_seed_addr = encode_segwit_address("bcrt", 2, same_seed_prog)
         assert_raises_rpc_error(
             -4,
-            "REFUSED: type 0x03 seed rescue",
+            "REFUSED: type 0x03 seed rescue reveals your master seed",
             w.buildrescueplan,
             same_seed_addr,
+            {"secret_type": "seed", "secret_hex": same_seed, "input_paths": {}, "acknowledge_seed_reveal": True},
+        )
+        # M1: Even for an unrelated destination, type 0x03 requires explicit acknowledge_seed_reveal=True
+        assert_raises_rpc_error(
+            -4,
+            "acknowledge_seed_reveal",
+            w.buildrescueplan,
+            dest_pq2,
             {"secret_type": "seed", "secret_hex": same_seed, "input_paths": {}},
         )
 
-        # Verify stateless aggregator script builder + dry-run batch queue
+        # Verify stateless aggregator script builder + dry-run batch queue (103-byte MRC v1 with root)
         agg_path = Path(__file__).resolve().parents[2] / "contrib" / "rescue-aggregator" / "aggregator.py"
         agg_spec = importlib.util.spec_from_file_location("rescue_agg", agg_path)
         agg_mod = importlib.util.module_from_spec(agg_spec)
         agg_spec.loader.exec_module(agg_mod)
         agg_state = agg_mod.AggregatorState(rpc=None, max_batch=2, burn_sats=COMMIT_BURN, fee_sats=50_000, dry_run=True)
-        r1 = agg_state.enqueue("aa" * 32, "bb" * 32)
+        r1 = agg_state.enqueue("aa" * 32, "bb" * 32, "11" * 32)
         assert_equal(r1["queued"], True)
         assert_equal(r1["txid"], None)
-        r2 = agg_state.enqueue("aa" * 32, "bb" * 32)
+        r2 = agg_state.enqueue("aa" * 32, "bb" * 32, "11" * 32)
         assert_equal(r2["duplicate"], True)
-        r3 = agg_state.enqueue("cc" * 32, "dd" * 32)
+        r3 = agg_state.enqueue("cc" * 32, "dd" * 32, "22" * 32)
         assert r3["txid"] is not None and r3["txid"].startswith("dry-run-")
         assert_equal(agg_state.batches_sent, 1)
 

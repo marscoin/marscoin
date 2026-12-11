@@ -167,27 +167,27 @@ A rescue proves knowledge of a secret the adversary cannot have:
 | Type | Secret `X` | Protects | Why the adversary can't have it |
 |---|---|---|---|
 | `0x01` key secret | The serialized public key (33 or 65 bytes) behind a P2PKH/P2WPKH output, or the redeem or witness script behind a P2SH/P2WSH output | Hashed outputs | Only a hash is on chain. Breaking EC needs the key first |
-| `0x02` derivation secret | A BIP32 extended private key (32-byte key ‖ 32-byte chain code). The derivation path from it to every spent key must contain at least one hardened step | Hashed **and** exposed outputs of HD wallets | Getting a node above a hardened step from anything below it needs an HMAC-SHA512 preimage |
-| `0x03` seed secret | A BIP32 seed (16 to 64 bytes); the master node is `HMAC-SHA512("Bitcoin seed", seed)` | Same as `0x02` | The master node is a hash of the seed |
+| `0x02` derivation secret | A BIP32 extended private key (32-byte key ‖ 32-byte chain code). The derivation path from it to every spent key must have **strictly one hardened step, in the first position** (`path[0]` hardened, all subsequent steps unhardened) | Hashed **and** exposed outputs of HD wallets (P2PK, P2PKH, P2WPKH, BIP49 P2SH-P2WPKH, BIP86 P2TR) | Getting a node above a hardened step from anything below it needs an HMAC-SHA512 preimage; restricting to a single leading hardened step makes the admissible secret unique per key |
+| `0x03` seed secret | A BIP32 seed (16 to 64 bytes); the master node is `HMAC-SHA512("Bitcoin seed", seed)`. All derivation steps must be **unhardened** | Legacy zero-hardened HD outputs (e.g., Electrum-style unhardened paths) | The master node is a hash of the seed; forbidding hardened steps prevents overlapping `0x02`/`0x03` claims |
 
-**Why one hardened step is required.** With an EC break and a leaked xpub
-(public key plus chain code), non-hardened derivation runs backwards. The
-adversary computes the child's private key, subtracts the HMAC tweak, and gets
-the parent private key. Across a hardened step that needs an HMAC-SHA512
-preimage, which the adversary doesn't have.
+**Why exactly one leading hardened step is required (`0x02`) and zero hardened steps (`0x03`).**
+- With an EC break and a leaked xpub (public key plus chain code), non-hardened derivation runs backwards. Across a hardened step that needs an HMAC-SHA512 preimage, which the adversary doesn't have.
+- Enforcing **strictly one hardened step at `path[0]`** for `0x02` and **zero hardened steps** for `0x03` guarantees every HD output has a **unique** admissible derivation secret: once an owner reveals `X`, no third party can derive a child node under `X` that still has a hardened step below it and register a competing `0x02` `AID` (`D` blocks later) during the grace window.
 
 **Which node to reveal.** Marscoin descriptor wallets derive at
 `m/84h/0h/0h/{0,1}/*` on mainnet (and `44h`, `49h`, `86h` for the other
 types).
-- Revealing the coin-level node `m/84h/0h` is sound, because the account step
-  `0h` below it is hardened.
+- Revealing the coin-level node `m/84h/0h` is sound and canonical: the path
+  `0h/{0,1}/*` has exactly one hardened step (`0h`) at index 0.
 - It exposes every account under that node. It also exposes Bitcoin keys if the
   same master key was ever used in a Bitcoin wallet: Marscoin descriptor wallets
   use coin type `0h`, the same as Bitcoin.
 - The account node `m/84h/0h/0h` is **not** sound, because only non-hardened
   steps lie below it.
-- Older Marscoin Core HD wallets derive at `m/0'/0'/i'`, all hardened, so any
-  ancestor works.
+- Older Marscoin Core HD wallets derive at `m/0'/0'/i'`, all hardened: the
+  unique admissible `0x02` secret is the lowest parent node **`m/0'/0'`**
+  (path `[i']`, strictly one hardened step at index 0). Higher ancestors are
+  rejected so no child-node `AID` can shadow a revealed parent.
 - Wallets from the Marscoin 1.x era used random, non-HD keys. Those outputs can
   only use a key secret, and only while the key is unrevealed.
 
@@ -206,10 +206,9 @@ Tagged hashes are BIP340-style: `TaggedHash(tag, m) = SHA256(SHA256(tag) ‖ SHA
 
 For each rescue transaction `T`, the **reveal digest** is
 `TaggedHash("Marscoin/Rescue/leaf", d)`, where `d` serializes:
-- `nVersion`, `nLockTime`
-- every input's outpoint and `nSequence`, in order
-- every output except the rescue-data output (3.5), value and scriptPubKey, in
-  order
+- `nVersion` (`int32_le`), `nLockTime` (`uint32_le`)
+- `CompactSize(vin.size())`, followed by every input's outpoint (`txid`, `uint32_le vout`) and `uint32_le nSequence`, in order
+- `CompactSize(non_mrr_vout_count)`, followed by every output except the rescue-data output (3.5): `int64_le nValue` and `CompactSize(spk.size()) ‖ scriptPubKey`, in order
 
 It excludes `scriptSig`, witnesses and the rescue-data output itself. Because
 the digest excludes signatures and its own proof data, the owner can commit
@@ -238,46 +237,55 @@ to a set of transactions, and derivation secrets are added.
 ### 3.3 Commitment transaction
 
 - A commitment is an output with scriptPubKey
-  `OP_RETURN <"MRC" ‖ 0x01 ‖ AID ‖ SDP>`: a 68-byte push.
+  `OP_RETURN OP_PUSHDATA1 0x64 <"MRC" ‖ 0x01 ‖ AID ‖ SDP ‖ R>`: a 100-byte push
+  (103-byte script). Carrying `R` alongside `SDP` prevents blind `AID` squatting:
+  at reveal time, validators verify `SDP == TaggedHash("Marscoin/Rescue/sdp", type ‖ X ‖ R)`
+  and skip any earlier junk commitment whose `SDP` does not authenticate its own `R`
+  under the revealed secret `X`.
 - Its value must be at least `COMMIT_BURN`, which is burned. This prices the
-  index entry; the proposed value is 0.01 MARS (open question Q2).
-- One transaction may carry many commitments. Commitments are hiding, so an
-  **aggregator** can batch other people's commitments without learning anything.
-  It can delay them but cannot steal.
+  index entry; `COMMIT_BURN` is `0.01 MARS` (`1,000,000` satoshis).
+- One transaction may carry many commitments. Commitments are hiding (`AID`,
+  `SDP`, and `R` are pseudorandom digests before reveal), so an **aggregator**
+  can batch other people's commitments without learning `X` or the reveal
+  transactions. It can delay them but cannot steal or squat.
 - Anyone may post a commitment, paid from any spendable input:
-  - before `H_bg`, a legacy coin
+  - before `H_bg`, a P2WPQH or legacy coin (wallets prefer P2WPQH when available
+    and lock rescue-plan inputs so funding never invalidates the reveal set)
   - after `H_bg`, a P2WPQH coin, or through an aggregator
 
   An owner whose coins are all legacy needs an aggregator, or someone else's
-  P2WPQH coin, after `H_bg`. A free public aggregator run by the Foundation is
-  open question Q3.
+  P2WPQH coin, after `H_bg`.
 - Commitments are accepted from `H_r = nRescueHeight` onward. This activation is
   separate from break-glass and is meant to ship with mainnet PQ activation
   (MQ-34), so owners can commit **pre-emptively** long before any emergency.
 
 ### 3.4 Commitment index (consensus state)
 
-Nodes keep an index from `AID` to the list of commitments carrying it, ordered
-by `(height, position in block)`. It is updated in block connect and disconnect
-with undo data, like the UTXO set.
+Nodes keep an index from `AID` to the list of commitments `(height, tx_pos, vout_pos, SDP, R)`
+carrying it, ordered by `(height, tx_pos, vout_pos)` (all commitments in a block are
+retained so a lower-`tx_pos` blind squatter in the same block cannot shadow the owner's
+authentic commitment). It is updated in block connect and disconnect with undo data, like
+the UTXO set.
 
 - **Expiry.** A commitment at height `c` expires at height `max(c, H_bg) + E`,
   unless it has been consumed. Pre-emptive commitments therefore stay alive until
   `E` blocks after break-glass.
-- **Active commitment.** For an `AID` at height `h`, it is the earliest
-  non-expired commitment. Once an `AID` has been consumed (3.5), its consuming
-  commitment stays active until that commitment expires, and later commitments
-  for the same `AID` are ignored forever.
-- **Size.** Each entry is about 140 bytes. One million commitments take about
-  140 MB of index and burn 10,000 MARS at the proposed `COMMIT_BURN`.
+- **Active commitment.** For an `AID` and revealed secret `(type, X)` at height `h`,
+  it is the earliest non-expired commitment whose `SDP` authenticates its committed
+  root `R` (`SDP == TaggedHash("Marscoin/Rescue/sdp", type ‖ X ‖ R)`). Once an `AID`
+  has been consumed (3.5), its consuming commitment stays active until that commitment
+  expires, and later commitments for the same `AID` are ignored forever.
+- **Size.** Each entry is about 170 bytes. One million commitments take about
+  170 MB of index and burn 10,000 MARS at `COMMIT_BURN`.
 
 ### 3.5 Reveal validity
 
 A **rescue reveal** is a transaction with exactly one rescue-data output:
 `OP_RETURN <"MRR" ‖ 0x01 ‖ claims>`, value 0, split into pushes of at most 520
-bytes (explicitly exempted from the `MAX_OP_RETURN_RELAY = 256` mempool policy
-cap once rescue activates). Concatenating all pushes yields the canonical byte
-stream:
+bytes (explicitly rejected by mempool policy with `rescue-reveal-inactive` before
+`H_bg` so secrets cannot leak early, and exempted from the `MAX_OP_RETURN_RELAY = 256`
+cap once break-glass activates and the payload decodes cleanly). Concatenating all
+pushes yields the canonical byte stream:
 
 ```text
 "MRR" (3B) || 0x01 (1B) || CompactSize(num_claims) || claim[0] || ...
@@ -307,10 +315,12 @@ At height `h`, a rescue reveal is valid if, besides all normal rules:
       (section 3.6).
    4. **Types `0x02` and `0x03`:** for each covered input, derive along its path
       from the revealed node, or from the master node of the revealed seed.
-      - Type `0x02` paths must contain a hardened step.
+      - Type `0x02` paths must have **strictly one hardened step, at index 0** (`path[0]` hardened, `path[1..]` unhardened).
+      - Type `0x03` paths must have **zero hardened steps** (all unhardened).
       - The derived key must match the spent output:
         - P2PK: the public key is equal
         - P2PKH and P2WPKH: HASH160 matches
+        - BIP49 P2SH-P2WPKH: `Hash160(OP_0 <Hash160(pk)>)` matches the P2SH script hash
         - P2TR: the BIP86 key-path output key matches (no script tree)
       - Multisig and other scripts are not supported by derivation secrets in v1
         (open question Q5).
@@ -336,14 +346,15 @@ that commitment expires. Nothing else can ever use that `AID` again.
   owner's commitment and insert its own earlier one. `D` is set well beyond any
   plausible reorg depth on a merged-mined chain.
 - **A revealed derivation secret exposes keys below it.** After a type `0x02` or
-  `0x03` reveal, everyone can compute every key below that node. The
-  derivation-secret `AID` is closed, but nothing stops key-secret claims for
-  those individual keys.
+  `0x03` reveal, everyone can compute every key below that node. Because the
+  unique-path rule (section 3.1) forbids competing child-node `0x02` claims under
+  that subtree, only type `0x01` key-secret claims can target unspent keys below
+  the revealed node.
   - So during the **grace period** `[H_bg, H_bg + W)`, type `0x01` reveals are
     invalid, and only derivation secrets work.
   - Owners of HD wallets must sweep everything below the revealed node, in one
-    committed reveal set, during that window. Anything they leave out can later
-    be claimed by anyone with a key secret.
+    committed reveal set, during that window. Anything they leave out can be
+    claimed by anyone with a key secret once `H_bg + W` arrives.
   - Owners of non-HD hashed coins wait `W` blocks, losing nothing, since their
     key is still secret.
 - **Leaked xpubs.** If an adversary knows a hashed output's key because an xpub
@@ -356,9 +367,10 @@ that commitment expires. Nothing else can ever use that `AID` again.
 | Attempt | Result |
 |---|---|
 | Junk commitments | Cost `COMMIT_BURN` plus fees each; bounded by block weight; expire after `E` |
-| Front-running a hashed output's commitment | Impossible: `AID` needs `X` |
+| Blind `AID` squatting (copying an `AID` from mempool with a random `SDP` to land earlier in a block) | Defeated: `MRC v1` commits `(AID, SDP, R)` and only authentic commitments satisfying `SDP == H(type ‖ X ‖ R)` can become active; earlier junk entries are skipped automatically |
+| Front-running a hashed output's commitment with a valid `SDP` | Impossible: computing a valid `(AID, SDP)` pair requires `X` |
 | Front-running an exposed output with a key secret | Possible, which is why exposed outputs need derivation secrets and why the grace period exists |
-| Owner commits to the wrong `R` | The owner waits until `E` (at most about 4 weeks) for that commitment to expire, then commits again. `X` stays secret meanwhile |
+| Owner commits to the wrong `R` | The owner waits until `E` (`63,000` blocks, ~90 days on mainnet) for that commitment to expire, then commits again. `X` stays secret meanwhile |
 | Censoring an owner's reveal | Delays the rescue; can't steal it (3.6). Censoring commitments is possible but untargeted, because commitments are hiding |
 | Commitments that reference a P2WPQH output | Irrelevant: P2WPQH never needs rescue |
 

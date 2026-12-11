@@ -209,6 +209,11 @@ class WalletPQPSBTTest(BitcoinTestFramework):
         assert_equal(node.finalizepsbt(forged_b64)["complete"], False)
         healed = wa.walletprocesspsbt(forged_b64, True, "DEFAULT", True, False)
         assert_equal(healed["complete"], False)
+        # L8: combinepsbt must let a valid MARSPQ 0x02 replace an earlier malformed OR forged 0x02!
+        comb_short = node.combinepsbt([p_short.to_base64(), healed["psbt"]])
+        assert_equal(node.finalizepsbt(comb_short)["complete"], True)
+        comb_forged = node.combinepsbt([forged_b64, healed["psbt"]])
+        assert_equal(node.finalizepsbt(comb_forged)["complete"], True)
         fin_healed = node.finalizepsbt(healed["psbt"])
         assert_equal(fin_healed["complete"], True)
         healed_txid = node.sendrawtransaction(fin_healed["hex"])

@@ -9,11 +9,16 @@ from decimal import Decimal
 import hashlib
 import time
 
+from test_framework.address import (
+    byte_to_base58,
+    key_to_p2pkh,
+)
 from test_framework.blocktools import (
     add_witness_commitment,
     create_block,
     create_coinbase,
 )
+from test_framework.key import ECKey
 from test_framework.messages import (
     COIN,
     COutPoint,
@@ -30,6 +35,7 @@ from test_framework.script import (
     OP_2DROP,
     OP_TRUE,
 )
+from test_framework.script_util import key_to_p2pkh_script
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -87,8 +93,20 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
         legacy_miner = w.getnewaddress("miner", "legacy")
 
         # --- 1. Pre-activation boundary (height < H_PQ) ---
+        # Mine block 1 to an external test key so we can intentionally craft a pre-H_pq
+        # OP_2 <32B> output via signrawtransactionwithkey (the wallet itself enforces M2
+        # and refuses to sign outputs paying to witness v2 before H_pq activates).
+        raw_priv = bytes.fromhex("31" * 32)
+        raw_ec = ECKey()
+        raw_ec.set(raw_priv, True)
+        raw_pub = raw_ec.get_pubkey().get_bytes()
+        raw_addr = key_to_p2pkh(raw_pub)
+        raw_spk = bytes(key_to_p2pkh_script(raw_pub))
+        raw_wif = byte_to_base58(raw_priv + b"\x01", 239)
+
         self.log.info(f"Mining 110 blocks pre-activation (H_pq={H_PQ})")
-        self.generatetoaddress(n0, 110, legacy_miner)
+        blk1_hash = self.generatetoaddress(n0, 1, raw_addr)[0]
+        self.generatetoaddress(n0, 109, legacy_miner)
         self.sync_blocks()
 
         dep_pre = n0.getdeploymentinfo()["deployments"]["pqwitness"]
@@ -101,16 +119,33 @@ class FeaturePQConsensusTest(BitcoinTestFramework):
         bogus_prog2 = b"\x22" * 32
         v2_spk1 = CScript([OP_2, bogus_prog1])
         v2_spk2 = CScript([OP_2, bogus_prog2])
-        raw_fund = w.createrawtransaction([], [{"data": "00"}])
-        fund_tx = tx_from_hex(raw_fund)
+        # Verify wallet signing refuses pre-H_pq witness v2 outputs (M2)
         u_fund = w.listunspent()[0]
-        fund_tx.vin = [CTxIn(COutPoint(int(u_fund["txid"], 16), u_fund["vout"]), b"", 0xFFFFFFFE)]
+        wallet_fund_tx = tx_from_hex(w.createrawtransaction([], [{"data": "00"}]))
+        wallet_fund_tx.vin = [CTxIn(COutPoint(int(u_fund["txid"], 16), u_fund["vout"]), b"", 0xFFFFFFFE)]
+        wallet_fund_tx.vout = [
+            CTxOut(2 * COIN, v2_spk1),
+            CTxOut(int((u_fund["amount"] - Decimal("2.01")) * COIN), bytes.fromhex(w.getaddressinfo(legacy_miner)["scriptPubKey"])),
+        ]
+        refused_fund = w.signrawtransactionwithwallet(wallet_fund_tx.serialize().hex())
+        assert_equal(refused_fund["complete"], False)
+
+        # Sign pre-activation consensus test fixture with external key (signrawtransactionwithkey)
+        cb1_tx = n0.getblock(blk1_hash, 2)["tx"][0]
+        cb1_txid = cb1_tx["txid"]
+        cb1_val = Decimal(str(cb1_tx["vout"][0]["value"]))
+        fund_tx = tx_from_hex(w.createrawtransaction([], [{"data": "00"}]))
+        fund_tx.vin = [CTxIn(COutPoint(int(cb1_txid, 16), 0), b"", 0xFFFFFFFE)]
         fund_tx.vout = [
             CTxOut(2 * COIN, v2_spk1),
             CTxOut(2 * COIN, v2_spk2),
-            CTxOut(int((u_fund["amount"] - Decimal("4.01")) * COIN), bytes.fromhex(w.getaddressinfo(legacy_miner)["scriptPubKey"])),
+            CTxOut(int((cb1_val - Decimal("4.01")) * COIN), bytes.fromhex(w.getaddressinfo(legacy_miner)["scriptPubKey"])),
         ]
-        signed_fund = w.signrawtransactionwithwallet(fund_tx.serialize().hex())
+        signed_fund = n0.signrawtransactionwithkey(
+            fund_tx.serialize().hex(),
+            [raw_wif],
+            [{"txid": cb1_txid, "vout": 0, "scriptPubKey": raw_spk.hex(), "amount": cb1_val}],
+        )
         assert signed_fund["complete"]
         fund_txid = n0.sendrawtransaction(signed_fund["hex"])
         self.generatetoaddress(n0, 1, legacy_miner)  # height 111
