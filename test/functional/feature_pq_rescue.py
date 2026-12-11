@@ -271,12 +271,13 @@ class FeaturePQRescueTest(BitcoinTestFramework):
         # Build 2-tx batch reveal set for type 0x02 + a 3rd dummy leaf for depth-2 proof
         rev_tx0 = make_p2pkh_spend(txid0, vout0, fund_val - 20_000, pq_dest_spk)
         rev_tx1 = make_p2pkh_spend(txid1, vout1, fund_val - 20_000, pq_dest_spk)
-        # Extra dummy leaves push Merkle proof depth to 9 (9*32 = 288B > MAX_OP_RETURN_RELAY=256B!)
+        # Extra dummy leaves (510 + 2 = 512 = 2^9 exact) guarantee deterministic proof depth 9
+        # for every leaf regardless of sort order (9*32 = 288B > MAX_OP_RETURN_RELAY=256B!).
         d0 = ref.reveal_digest(**tx_dict_for_digest(rev_tx0))
         d1 = ref.reveal_digest(**tx_dict_for_digest(rev_tx1))
-        extra_leaves = [ref.tagged_hash("Marscoin/Rescue/leaf", f"pad-{i}".encode()) for i in range(300)]
+        extra_leaves = [ref.tagged_hash("Marscoin/Rescue/leaf", f"pad-{i}".encode()) for i in range(510)]
         root_02, proofs_02 = ref.build_sorted_merkle([d0, d1] + extra_leaves)
-        assert len(proofs_02[d0]) >= 8
+        assert_equal(len(proofs_02[d0]), 9)
 
         aid_02 = ref.compute_aid(ref.SECRET_BIP32_NODE, node_secret)
         sdp_02 = ref.compute_sdp(ref.SECRET_BIP32_NODE, node_secret, root_02)
