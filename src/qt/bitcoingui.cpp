@@ -362,6 +362,10 @@ void BitcoinGUI::createActions()
     m_migrate_wallet_action->setStatusTip(tr("Migrate a wallet"));
     m_migrate_wallet_menu = new QMenu(this);
 
+    m_quantum_migrate_action = new QAction(tr("Migrate to &Quantum-Safe…"), this);
+    m_quantum_migrate_action->setEnabled(false);
+    m_quantum_migrate_action->setStatusTip(tr("Sweep legacy outputs to post-quantum P2WPQH (mars1z…) addresses"));
+
     showHelpMessageAction = new QAction(tr("&Command-line options"), this);
     showHelpMessageAction->setMenuRole(QAction::NoRole);
     showHelpMessageAction->setStatusTip(tr("Show the %1 help message to get a list with possible Marscoin command-line options").arg(PACKAGE_NAME));
@@ -385,6 +389,7 @@ void BitcoinGUI::createActions()
     {
         connect(encryptWalletAction, &QAction::triggered, walletFrame, &WalletFrame::encryptWallet);
         connect(backupWalletAction, &QAction::triggered, walletFrame, &WalletFrame::backupWallet);
+        connect(m_quantum_migrate_action, &QAction::triggered, walletFrame, &WalletFrame::migrateToQuantumSafe);
         connect(changePassphraseAction, &QAction::triggered, walletFrame, &WalletFrame::changePassphrase);
         connect(signMessageAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
         connect(signMessageAction, &QAction::triggered, [this]{ gotoSignMessageTab(); });
@@ -504,6 +509,7 @@ void BitcoinGUI::createMenuBar()
         file->addAction(m_close_wallet_action);
         file->addAction(m_close_all_wallets_action);
         file->addAction(m_migrate_wallet_action);
+        file->addAction(m_quantum_migrate_action);
         file->addSeparator();
         file->addAction(backupWalletAction);
         file->addAction(m_restore_wallet_action);
@@ -828,6 +834,7 @@ void BitcoinGUI::setWalletActionsEnabled(bool enabled)
     openAction->setEnabled(enabled);
     m_close_wallet_action->setEnabled(enabled);
     m_close_all_wallets_action->setEnabled(enabled);
+    m_quantum_migrate_action->setEnabled(enabled);
 }
 
 void BitcoinGUI::createTrayIcon()

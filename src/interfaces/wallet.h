@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -51,6 +52,9 @@ using isminefilter = std::underlying_type<isminetype>::type;
 namespace interfaces {
 
 class Handler;
+struct QuantumMigrationBatch;
+struct QuantumMigrationResult;
+struct QuantumMigrationStatus;
 struct WalletAddress;
 struct WalletBalances;
 struct WalletTx;
@@ -285,6 +289,19 @@ public:
     //! Return whether is a legacy wallet
     virtual bool isLegacy() = 0;
 
+    //! Return post-quantum UTXO migration accounting (WO-017 / MQ-24b).
+    virtual QuantumMigrationStatus getQuantumMigrationStatus() = 0;
+
+    //! Return post-quantum UTXO migration accounting without blocking if wallet is busy.
+    virtual bool tryGetQuantumMigrationStatus(QuantumMigrationStatus& status) = 0;
+
+    //! Plan (dry_run=true) or execute (dry_run=false) batched legacy-to-P2WPQH migration.
+    virtual util::Result<QuantumMigrationResult> migrateToPQ(
+        const std::string& mode,
+        bool dry_run,
+        std::optional<CFeeRate> fee_rate,
+        int64_t max_tx_weight) = 0;
+
     //! Register handler for unload message.
     using UnloadFn = std::function<void()>;
     virtual std::unique_ptr<Handler> handleUnload(UnloadFn fn) = 0;
@@ -444,6 +461,64 @@ struct WalletMigrationResult
     std::optional<std::string> watchonly_wallet_name;
     std::optional<std::string> solvables_wallet_name;
     fs::path backup_path;
+};
+
+//! Real-time post-quantum UTXO migration accounting (WO-017 / MQ-24b).
+struct QuantumMigrationStatus
+{
+    std::string wallet_name;
+    bool migration_enabled{false};
+    bool is_descriptor_wallet{false};
+    bool has_pq_descriptors{false};
+    bool private_keys_disabled{false};
+    std::string phase;
+    int tx_count{0};
+    CAmount balance_trusted{0};
+    CAmount balance_untrusted_pending{0};
+    CAmount balance_immature{0};
+    CAmount balance_watchonly_trusted{0};
+    CAmount pq_balance{0};
+    int64_t pq_utxo_count{0};
+    CAmount legacy_exposed_balance{0};
+    int64_t legacy_exposed_utxo_count{0};
+    CAmount legacy_hashed_balance{0};
+    int64_t legacy_hashed_utxo_count{0};
+    bool exposure_is_lower_bound{true};
+    CAmount remaining_legacy_balance{0};
+    double min_fee_rate_sat_vb{1.0};
+    std::string recommended_next_action;
+};
+
+//! Single planned or broadcast batch transaction in a post-quantum migration sweep.
+struct QuantumMigrationBatch
+{
+    std::string exposure_class;
+    int64_t input_count{0};
+    CAmount input_value{0};
+    CAmount fee{0};
+    CAmount output_value{0};
+    int64_t weight{0};
+    std::optional<std::string> destination;
+    std::optional<std::string> txid;
+};
+
+//! Summary of a dry-run or executed post-quantum migration sweep.
+struct QuantumMigrationResult
+{
+    bool dry_run{true};
+    std::string mode;
+    double fee_rate_sat_vb{0.0};
+    int64_t max_tx_weight{0};
+    int64_t tx_count{0};
+    int64_t total_inputs{0};
+    int64_t skipped_dust_inputs{0};
+    CAmount total_input_value{0};
+    CAmount total_fee{0};
+    CAmount total_output_value{0};
+    double estimated_signing_seconds{0.0};
+    bool created_new_pq_root{false};
+    std::string backup_warning;
+    std::vector<QuantumMigrationBatch> batches;
 };
 
 //! Return implementation of Wallet interface. This function is defined in

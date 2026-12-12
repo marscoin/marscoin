@@ -6,6 +6,8 @@
 #include <script/sign.h>
 
 #include <consensus/amount.h>
+#include <crypto/pq_sphincs.h>
+#include <crypto/sha256.h>
 #include <key.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -14,6 +16,7 @@
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
+#include <support/cleanse.h>
 #include <uint256.h>
 #include <util/translation.h>
 #include <util/vector.h>
@@ -87,6 +90,49 @@ bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider&
     // Use uint256{} as aux_rnd for now.
     if (!key.SignSchnorr(hash, sig, merkle_root, {})) return false;
     if (nHashType) sig.push_back(nHashType);
+    return true;
+}
+
+bool MutableTransactionSignatureCreator::CreatePQSig(const SigningProvider& provider, std::vector<unsigned char>& sig_payload, const uint256& program, SigVersion sigversion) const
+{
+    assert(sigversion == SigVersion::WITNESS_V2_PQ);
+
+    // Retrieve PQ private key from provider (RAII-cleansed on all return paths — P3-M3)
+    uint8_t param_set_id{0};
+    std::vector<unsigned char> pubkey;
+    std::vector<unsigned char> privkey;
+    struct PrivKeyCleaner {
+        std::vector<unsigned char>& buf;
+        ~PrivKeyCleaner() { if (!buf.empty()) memory_cleanse(buf.data(), buf.size()); }
+    } privkey_cleaner{privkey};
+    if (!provider.GetPQKey(program, param_set_id, pubkey, privkey)) {
+        return false;
+    }
+
+    // Keys with a retired or unknown parameter set (such as round-3 SPHINCS+, 0x00) can't sign.
+    if (!pq::sphincs::IsSupportedParameterSet(param_set_id)) return false;
+
+    // The P2WPQH signature hash commits to every spent amount and scriptPubKey,
+    // so signing needs the full precomputed data (doc/quantum-p2wpqh-sighash-v1.md).
+    if (!m_txdata || !m_txdata->m_bip341_taproot_ready || !m_txdata->m_spent_outputs_ready) return false;
+    if (nHashType < 0 || nHashType > 0xff || !IsValidPQHashType(static_cast<uint8_t>(nHashType))) return false;
+    const uint8_t hash_type = static_cast<uint8_t>(nHashType);
+
+    uint256 sighash;
+    if (!SignatureHashPQ(sighash, m_txto, nIn, hash_type, param_set_id, pubkey, *m_txdata, MissingDataBehavior::FAIL)) return false;
+
+    // Sign with SLH-DSA
+    const auto param_set = static_cast<pq::sphincs::ParameterSet>(param_set_id);
+    std::string sign_error;
+    if (!pq::sphincs::SignMessage(param_set,
+            Span<const unsigned char>(privkey.data(), privkey.size()),
+            Span<const unsigned char>(sighash.begin(), 32),
+            sig_payload, sign_error)) {
+        return false;
+    }
+    // SIGHASH_DEFAULT is implied by a missing hash type byte.
+    if (hash_type != SIGHASH_DEFAULT) sig_payload.push_back(hash_type);
+
     return true;
 }
 
@@ -476,6 +522,60 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
     case TxoutType::WITNESS_V1_TAPROOT:
         return SignTaproot(provider, creator, WitnessV1Taproot(XOnlyPubKey{vSolutions[0]}), sigdata, ret);
 
+    case TxoutType::WITNESS_V2_PQ: {
+        // Post-quantum SLH-DSA witness stack: <sig_payload> <param_set_id> <pubkey>
+        uint256 program(vSolutions[0]);
+
+        // 1. Check for an existing verified MARSPQ PSBT partial signature (subtype 0x02) matching
+        //    `program` so finalizepsbt works offline with DUMMY_SIGNING_PROVIDER (WO-018), while
+        //    rejecting poisoned/malformed partial sigs so legitimate signers can replace them (P3-M4).
+        for (const auto& [id_pk, sig_payload] : sigdata.pq_partial_sigs) {
+            if (id_pk.empty()) continue;
+            const auto* info = pq::sphincs::GetParamSetInfo(id_pk[0]);
+            if (!info || id_pk.size() != 1 + info->public_key_size) continue;
+            const size_t base_sig_len = 1 + info->signature_size;
+            const bool valid_len = (sig_payload.size() == base_sig_len) ||
+                (sig_payload.size() == base_sig_len + 1 && IsValidPQHashType(sig_payload.back()) && sig_payload.back() != SIGHASH_DEFAULT);
+            if (!valid_len || sig_payload[0] != id_pk[0]) continue;
+            uint256 candidate;
+            CSHA256().Write(id_pk.data(), id_pk.size()).Finalize(candidate.begin());
+            if (candidate == program &&
+                creator.Checker().CheckPQSignature(sig_payload, id_pk[0], Span<const unsigned char>{id_pk.data() + 1, id_pk.size() - 1}, nullptr)) {
+                ret.push_back(sig_payload);
+                ret.push_back({id_pk[0]});
+                ret.emplace_back(id_pk.begin() + 1, id_pk.end());
+                return true;
+            }
+        }
+
+        // 2. Populate public key metadata (MARSPQ subtype 0x01) even when watch-only / sign=false.
+        uint8_t param_set_id{0};
+        std::vector<unsigned char> pubkey;
+        std::vector<unsigned char> privkey;
+        if (!provider.GetPQKey(program, param_set_id, pubkey, privkey)) {
+            return false;
+        }
+        memory_cleanse(privkey.data(), privkey.size());
+        privkey.clear();
+
+        std::vector<unsigned char> id_pk;
+        id_pk.reserve(1 + pubkey.size());
+        id_pk.push_back(param_set_id);
+        id_pk.insert(id_pk.end(), pubkey.begin(), pubkey.end());
+        sigdata.pq_pubkeys.emplace(id_pk, std::vector<unsigned char>{});
+
+        // 3. Sign if provider holds the secret key and txdata has all spent outputs.
+        std::vector<unsigned char> sig_payload;
+        if (!creator.CreatePQSig(provider, sig_payload, program, SigVersion::WITNESS_V2_PQ)) {
+            return false;
+        }
+        sigdata.pq_partial_sigs[id_pk] = sig_payload;
+        ret.push_back(std::move(sig_payload));
+        ret.push_back({param_set_id});
+        ret.push_back(std::move(pubkey));
+        return true;
+    }
+
     case TxoutType::ANCHOR:
         return true;
     } // no default case, so the compiler can warn about missing cases
@@ -553,6 +653,12 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
         sigdata.witness = true;
         result.clear();
     } else if (whichType == TxoutType::WITNESS_V1_TAPROOT && !P2SH) {
+        sigdata.witness = true;
+        if (solved) {
+            sigdata.scriptWitness.stack = std::move(result);
+        }
+        result.clear();
+    } else if (whichType == TxoutType::WITNESS_V2_PQ && !P2SH) {
         sigdata.witness = true;
         if (solved) {
             sigdata.scriptWitness.stack = std::move(result);
@@ -692,6 +798,11 @@ void SignatureData::MergeSignatureData(SignatureData sigdata)
         witness_script = sigdata.witness_script;
     }
     signatures.insert(std::make_move_iterator(sigdata.signatures.begin()), std::make_move_iterator(sigdata.signatures.end()));
+    pq_pubkeys.insert(sigdata.pq_pubkeys.begin(), sigdata.pq_pubkeys.end());
+    pq_partial_sigs.insert(sigdata.pq_partial_sigs.begin(), sigdata.pq_partial_sigs.end());
+    if (pq_multisig_desc.empty() && !sigdata.pq_multisig_desc.empty()) {
+        pq_multisig_desc = std::move(sigdata.pq_multisig_desc);
+    }
 }
 
 bool SignSignature(const SigningProvider &provider, const CScript& fromPubKey, CMutableTransaction& txTo, unsigned int nIn, const CAmount& amount, int nHashType, SignatureData& sig_data)

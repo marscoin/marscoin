@@ -9,6 +9,7 @@
 #include <addresstype.h>
 #include <blockfilter.h>
 #include <chain.h>
+#include <chainparams.h>
 #include <coins.h>
 #include <common/args.h>
 #include <common/messages.h>
@@ -17,6 +18,8 @@
 #include <common/system.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
+#include <crypto/pq_hd.h>
+#include <crypto/pq_sphincs.h>
 #include <consensus/validation.h>
 #include <external_signer.h>
 #include <interfaces/chain.h>
@@ -47,6 +50,7 @@
 #include <support/allocators/secure.h>
 #include <support/allocators/zeroafterfree.h>
 #include <support/cleanse.h>
+#include <util/chaintype.h>
 #include <sync.h>
 #include <tinyformat.h>
 #include <uint256.h>
@@ -588,6 +592,8 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
                 UpgradeKeyMetadata();
                 // Now that we've unlocked, upgrade the descriptor cache
                 UpgradeDescriptorCache();
+                // Now that we've unlocked, encrypt any plaintext post-quantum keys
+                UpgradePlaintextPQKeys();
                 return true;
             }
         }
@@ -838,6 +844,12 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK2(m_relock_mutex, cs_wallet);
+        // Collect post-quantum keys before the transaction starts; they are not
+        // held by a ScriptPubKeyMan, so they are encrypted separately below.
+        std::vector<std::pair<uint256, PQKeyData>> plaintext_pq_keys;
+        if (!ReadPlaintextPQKeys(plaintext_pq_keys)) {
+            return false;
+        }
         mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(GetDatabase());
         if (!encrypted_batch->TxnBegin()) {
@@ -857,6 +869,15 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
                 // die and let the user reload the unencrypted wallet.
                 assert(false);
             }
+        }
+
+        if (!EncryptPQKeys(_vMasterKey, plaintext_pq_keys, *encrypted_batch)) {
+            encrypted_batch->TxnAbort();
+            delete encrypted_batch;
+            encrypted_batch = nullptr;
+            // The ScriptPubKeyMans above already encrypted their keys in memory;
+            // die and let the user reload the unencrypted wallet.
+            assert(false);
         }
 
         // Encryption was introduced in version 0.4.0
@@ -1629,6 +1650,16 @@ isminetype CWallet::IsMine(const CScript& script) const
         return res;
     }
 
+    // Check for post-quantum witness v2 outputs
+    int witness_version;
+    std::vector<unsigned char> witness_program;
+    if (script.IsWitnessProgram(witness_version, witness_program) &&
+        witness_version == 2 && witness_program.size() == 32) {
+        if (HavePQKey(uint256(witness_program))) {
+            return ISMINE_SPENDABLE;
+        }
+    }
+
     // Legacy wallet
     if (LegacyScriptPubKeyMan* spkm = GetLegacyScriptPubKeyMan()) {
         return spkm->IsMine(script);
@@ -2172,12 +2203,90 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
 
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
+    bool pq_active;
+    {
+        LOCK(cs_wallet);
+        pq_active = IsPQActive();
+    }
+    // Where consensus doesn't enforce witness v2, a signature would not protect
+    // witness v2 inputs AND paying to a witness v2 output would create an
+    // anyone-can-spend output (M2), so refuse to sign either before H_pq.
+    std::map<COutPoint, Coin> spk_man_coins{coins};
+    std::set<unsigned int> inactive_pq_inputs;
+    if (!pq_active) {
+        for (const CTxOut& txout : tx.vout) {
+            int witness_version;
+            std::vector<unsigned char> witness_program;
+            if (txout.scriptPubKey.IsWitnessProgram(witness_version, witness_program) && witness_version == 2) {
+                for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+                    input_errors[i] = _("Cannot sign transaction paying to a post-quantum (witness v2) output: witness v2 spends are not enforced by consensus on this chain yet");
+                }
+                return false;
+            }
+        }
+        for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+            const auto coin_it = spk_man_coins.find(tx.vin[i].prevout);
+            if (coin_it == spk_man_coins.end()) continue;
+            int witness_version;
+            std::vector<unsigned char> witness_program;
+            if (coin_it->second.out.scriptPubKey.IsWitnessProgram(witness_version, witness_program) && witness_version == 2) {
+                spk_man_coins.erase(coin_it);
+                inactive_pq_inputs.insert(i);
+            }
+        }
+    }
+
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
         // so we can exit early and return true if that happens
-        if (spk_man->SignTransaction(tx, coins, sighash, input_errors)) {
+        if (spk_man->SignTransaction(tx, spk_man_coins, sighash, input_errors) && inactive_pq_inputs.empty()) {
             return true;
+        }
+    }
+    for (unsigned int i : inactive_pq_inputs) {
+        input_errors[i] = _("Post-quantum signing is disabled: witness v2 spends are not enforced by consensus on this chain yet");
+    }
+
+    // Try PQ key signing for any witness v2 inputs
+    // Build a FlatSigningProvider with PQ keys from the wallet DB
+    {
+        FlatSigningProvider pq_provider;
+        std::map<int, bilingual_str> pq_errors;
+        for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+            const auto coin_it = coins.find(tx.vin[i].prevout);
+            if (coin_it == coins.end()) continue;
+            int witness_version;
+            std::vector<unsigned char> witness_program;
+            if (!coin_it->second.out.scriptPubKey.IsWitnessProgram(witness_version, witness_program) ||
+                witness_version != 2 || witness_program.size() != 32) {
+                continue;
+            }
+            const uint256 program(witness_program);
+            if (!HavePQKey(program)) continue;
+            if (!pq_active) {
+                pq_errors[i] = _("Post-quantum signing is disabled: witness v2 spends are not enforced by consensus on this chain yet");
+                continue;
+            }
+            if (IsLocked()) {
+                pq_errors[i] = _("Wallet is locked; unlock it to sign post-quantum inputs");
+                continue;
+            }
+            PQKeyData key;
+            if (!GetPQKey(program, key)) {
+                pq_errors[i] = _("Unable to read or decrypt the post-quantum key for this input");
+                continue;
+            }
+            pq_provider.pq_keys[program] = std::move(key);
+        }
+        if (!pq_provider.pq_keys.empty()) {
+            if (::SignTransaction(tx, &pq_provider, coins, sighash, input_errors) && pq_errors.empty()) {
+                return true;
+            }
+        }
+        // Keep the specific reason for PQ inputs that were not signed
+        for (auto& [index, error] : pq_errors) {
+            input_errors[index] = std::move(error);
         }
     }
 
@@ -2214,6 +2323,28 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
     }
 
     const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
+    const bool pq_active = IsPQActive();
+
+    // Refuse to sign any PSBT spending OR paying to a witness v2 (P2WPQH) output
+    // prior to H_pq activation (P3-H1 / M2).
+    if (sign && !pq_active) {
+        for (const CTxOut& txout : psbtx.tx->vout) {
+            int wit_ver = 0;
+            std::vector<unsigned char> wit_prog;
+            if (txout.scriptPubKey.IsWitnessProgram(wit_ver, wit_prog) && wit_ver == 2) {
+                return PSBTError::UNSUPPORTED;
+            }
+        }
+        for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
+            CTxOut utxo;
+            if (!psbtx.GetInputUTXO(utxo, i)) continue;
+            int wit_ver = 0;
+            std::vector<unsigned char> wit_prog;
+            if (utxo.scriptPubKey.IsWitnessProgram(wit_ver, wit_prog) && wit_ver == 2) {
+                return PSBTError::UNSUPPORTED;
+            }
+        }
+    }
 
     // Fill in information from ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
@@ -2225,6 +2356,35 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
 
         if (n_signed) {
             (*n_signed) += n_signed_this_spkm;
+        }
+    }
+
+    // Also support standalone (pre-HD) pqkey/cpqkey records in FillPSBT (P3-L3).
+    if (pq_active) {
+        FlatSigningProvider standalone_pq;
+        for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
+            if (PSBTInputSigned(psbtx.inputs.at(i))) continue;
+            CTxOut utxo;
+            if (!psbtx.GetInputUTXO(utxo, i)) continue;
+            int wit_ver = 0;
+            std::vector<unsigned char> wit_prog;
+            if (!utxo.scriptPubKey.IsWitnessProgram(wit_ver, wit_prog) || wit_ver != 2 || wit_prog.size() != 32) continue;
+            const uint256 program(wit_prog);
+            if (!HavePQKey(program)) continue;
+            if (IsLocked()) continue;
+            PQKeyData key;
+            if (GetPQKey(program, key)) {
+                standalone_pq.pq_keys[program] = std::move(key);
+            }
+        }
+        if (!standalone_pq.pq_keys.empty()) {
+            const HidingSigningProvider provider(&standalone_pq, /*hide_secret=*/!sign, /*hide_origin=*/!bip32derivs);
+            for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
+                PSBTInput& input = psbtx.inputs.at(i);
+                if (PSBTInputSigned(input)) continue;
+                SignPSBTInput(provider, psbtx, i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize);
+                if (n_signed && PSBTInputSigned(input)) (*n_signed)++;
+            }
         }
     }
 
@@ -2254,13 +2414,30 @@ SigningResult CWallet::SignMessage(const std::string& message, const PKHash& pkh
 
 OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const
 {
+    AssertLockHeld(cs_wallet);
     // If -changetype is specified, always use that change type.
     if (change_type) {
         return *change_type;
     }
 
-    // if m_default_address_type is legacy, use legacy address as change.
+    const bool has_pq_spkman{GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr && IsPQActive()};
+    const bool has_legacy_spkman{GetScriptPubKeyMan(OutputType::LEGACY, /*internal=*/true) != nullptr};
+
+    // Check whether any recipient is post-quantum before applying the legacy default,
+    // and fall back to PQ change on a PQ-only wallet (WO-016 / MQ-24a).
+    const bool any_pq = std::any_of(vecSend.cbegin(), vecSend.cend(), [](const CRecipient& r) {
+        return std::holds_alternative<WitnessV2PQ>(r.dest);
+    });
+    if (has_pq_spkman && any_pq) {
+        return OutputType::BECH32_PQ;
+    }
+
+    // if m_default_address_type is legacy, use legacy address as change (unless
+    // the wallet only has PQ keys).
     if (m_default_address_type == OutputType::LEGACY) {
+        if (!has_legacy_spkman && has_pq_spkman) {
+            return OutputType::BECH32_PQ;
+        }
         return OutputType::LEGACY;
     }
 
@@ -2297,7 +2474,6 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
         // As of 2021 about 80% of all SH are wrapping WPKH, so use that
         return OutputType::P2SH_SEGWIT;
     }
-    const bool has_legacy_spkman(GetScriptPubKeyMan(OutputType::LEGACY, /*internal=*/true));
     if (has_legacy_spkman && any_pkh) {
         // Currently pkh is the only type supported by the LEGACY spkman
         return OutputType::LEGACY;
@@ -2308,6 +2484,10 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
     }
     if (has_bech32_spkman) {
         return OutputType::BECH32;
+    }
+    // A wallet with only post-quantum keys, such as one restored from its wpq() descriptors
+    if (has_pq_spkman) {
+        return OutputType::BECH32_PQ;
     }
     // else use m_default_address_type for change
     return m_default_address_type;
@@ -2555,6 +2735,9 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
 util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, const std::string label)
 {
     LOCK(cs_wallet);
+    if (type == OutputType::BECH32_PQ && !IsPQActive()) {
+        return util::Error{_("Post-quantum (witness v2) addresses cannot be generated before consensus activation")};
+    }
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -2648,6 +2831,9 @@ std::set<std::string> CWallet::ListAddrBookLabels(const std::optional<AddressPur
 
 util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool internal)
 {
+    if (type == OutputType::BECH32_PQ && !pwallet->IsPQActive()) {
+        return util::Error{_("Post-quantum (witness v2) addresses cannot be generated before consensus activation")};
+    }
     m_spk_man = pwallet->GetScriptPubKeyMan(type, internal);
     if (!m_spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -3512,7 +3698,7 @@ std::set<ScriptPubKeyMan*> CWallet::GetActiveScriptPubKeyMans() const
 {
     std::set<ScriptPubKeyMan*> spk_mans;
     for (bool internal : {false, true}) {
-        for (OutputType t : OUTPUT_TYPES) {
+        for (OutputType t : OUTPUT_TYPES_WITH_PQ) {
             auto spk_man = GetScriptPubKeyMan(t, internal);
             if (spk_man) {
                 spk_mans.insert(spk_man);
@@ -3682,6 +3868,148 @@ bool CWallet::WithEncryptionKey(std::function<bool (const CKeyingMaterial&)> cb)
     return cb(vMasterKey);
 }
 
+bool CWallet::IsPQActive() const
+{
+    AssertLockHeld(cs_wallet);
+    const Consensus::Params& cp = Params().GetConsensus();
+    if (Params().GetChainType() == ChainType::MAIN) {
+        // Require 6 confirmations past H_pq on mainnet so a shallow reorg
+        // across the activation boundary cannot turn a freshly broadcast
+        // mars1z... output into an anyone-can-spend output (L8).
+        constexpr int MAINNET_PQ_REORG_MARGIN{6};
+        return m_last_block_processed_height >= MAINNET_PQ_REORG_MARGIN &&
+               cp.IsPQWitnessActive(m_last_block_processed_height - MAINNET_PQ_REORG_MARGIN);
+    }
+    return cp.IsPQWitnessActive(m_last_block_processed_height + 1);
+}
+
+namespace {
+//! A FIPS 205 SLH-DSA secret key ends with its public key (PK.seed || PK.root).
+bool PQSecretMatchesPubKey(uint8_t param_set_id, Span<const unsigned char> secret, const std::vector<unsigned char>& pubkey)
+{
+    const auto* info = pq::sphincs::GetParamSetInfo(param_set_id);
+    return info != nullptr &&
+           secret.size() == info->secret_key_size &&
+           pubkey.size() == info->public_key_size &&
+           std::equal(pubkey.begin(), pubkey.end(), secret.end() - pubkey.size());
+}
+
+//! Encrypt a PQ secret key under the wallet master key. The witness program,
+//! a hash of the parameter set and public key, serves as the IV.
+bool EncryptPQSecret(const CKeyingMaterial& master_key, const uint256& program,
+                     const std::vector<unsigned char>& privkey, std::vector<unsigned char>& crypted)
+{
+    const CKeyingMaterial secret(privkey.begin(), privkey.end());
+    return EncryptSecret(master_key, secret, program, crypted);
+}
+} // namespace
+
+bool CWallet::AddPQKey(const uint256& program, uint8_t param_set_id,
+                       const std::vector<unsigned char>& pubkey,
+                       const std::vector<unsigned char>& privkey)
+{
+    AssertLockHeld(cs_wallet);
+    if (!PQSecretMatchesPubKey(param_set_id, privkey, pubkey)) return false;
+    WalletBatch batch(GetDatabase());
+    if (!IsCrypted()) {
+        if (!batch.WritePQKey(program, param_set_id, pubkey, privkey)) return false;
+        m_cached_pq_programs.insert(program);
+        return true;
+    }
+    if (vMasterKey.empty()) return false;
+    std::vector<unsigned char> crypted;
+    if (!EncryptPQSecret(vMasterKey, program, privkey, crypted)) return false;
+    if (!batch.WriteCryptedPQKey(program, param_set_id, pubkey, crypted)) return false;
+    m_cached_pq_programs.insert(program);
+    return true;
+}
+
+void CWallet::CachePQKeyProgram(const uint256& program)
+{
+    AssertLockHeld(cs_wallet);
+    m_cached_pq_programs.insert(program);
+}
+
+bool CWallet::HavePQKey(const uint256& program) const
+{
+    LOCK(cs_wallet);
+    return m_cached_pq_programs.count(program) > 0;
+}
+
+bool CWallet::GetPQKey(const uint256& program, PQKeyData& key) const
+{
+    WalletBatch batch(GetDatabase());
+    std::vector<unsigned char> crypted;
+    if (batch.ReadCryptedPQKey(program, key.param_set_id, key.pubkey, crypted)) {
+        LOCK(cs_wallet);
+        if (vMasterKey.empty()) return false;
+        CKeyingMaterial secret;
+        if (!DecryptSecret(vMasterKey, crypted, program, secret)) return false;
+        if (!PQSecretMatchesPubKey(key.param_set_id, secret, key.pubkey)) return false;
+        key.privkey.assign(secret.begin(), secret.end());
+        return true;
+    }
+    if (IsCrypted()) {
+        LOCK(cs_wallet);
+        if (vMasterKey.empty()) return false;
+    }
+    return batch.ReadPQKey(program, key.param_set_id, key.pubkey, key.privkey);
+}
+
+bool CWallet::ReadPlaintextPQKeys(std::vector<std::pair<uint256, PQKeyData>>& keys) const
+{
+    WalletBatch batch(GetDatabase());
+    std::vector<uint256> programs;
+    if (!batch.ListPlaintextPQKeyPrograms(programs)) return false;
+    for (const uint256& program : programs) {
+        PQKeyData key;
+        if (!batch.ReadPQKey(program, key.param_set_id, key.pubkey, key.privkey)) return false;
+        keys.emplace_back(program, std::move(key));
+    }
+    return true;
+}
+
+bool CWallet::EncryptPQKeys(const CKeyingMaterial& master_key,
+                            const std::vector<std::pair<uint256, PQKeyData>>& keys,
+                            WalletBatch& batch) const
+{
+    for (const auto& [program, key] : keys) {
+        std::vector<unsigned char> crypted;
+        if (!EncryptPQSecret(master_key, program, key.privkey, crypted)) return false;
+        if (!batch.WriteCryptedPQKey(program, key.param_set_id, key.pubkey, crypted)) return false;
+        if (!batch.ErasePQKey(program)) return false;
+    }
+    return true;
+}
+
+void CWallet::UpgradePlaintextPQKeys()
+{
+    AssertLockHeld(cs_wallet);
+    if (!IsCrypted() || vMasterKey.empty()) return;
+    std::vector<std::pair<uint256, PQKeyData>> keys;
+    if (!ReadPlaintextPQKeys(keys)) {
+        WalletLogPrintf("Error reading unencrypted post-quantum keys\n");
+        return;
+    }
+    if (keys.empty()) return;
+    WalletBatch batch(GetDatabase());
+    if (!batch.TxnBegin()) return;
+    if (!EncryptPQKeys(vMasterKey, keys, batch)) {
+        batch.TxnAbort();
+        WalletLogPrintf("Error encrypting unencrypted post-quantum keys\n");
+        return;
+    }
+    if (!batch.TxnCommit()) {
+        WalletLogPrintf("Error saving encrypted post-quantum keys\n");
+        return;
+    }
+    // Rewrite/VACUUM wallet DB so erased plaintext SLH-DSA secret keys are purged from disk slack space (P3-M3).
+    if (!GetDatabase().Rewrite()) {
+        WalletLogPrintf("Warning: failed to rewrite wallet database after encrypting post-quantum keys\n");
+    }
+    WalletLogPrintf("Encrypted %u previously unencrypted post-quantum keys\n", keys.size());
+}
+
 bool CWallet::HasEncryptionKeys() const
 {
     return !mapMasterKeys.empty();
@@ -3742,8 +4070,74 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const CExtKey& master_key)
         }
     }
 
+    // Post-quantum keys, on chains where P2WPQH is or will be enforced (or when
+    // rotating existing wpq() descriptors during EncryptWallet, M4).
+    if (Params().GetConsensus().nPQWitnessActivationHeight > 0 ||
+        GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) != nullptr ||
+        GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr) {
+        SetupPQDescriptorScriptPubKeyMans(batch, /*replace_existing=*/true);
+    }
+
     // Ensure information is committed to disk
     if (!batch.TxnCommit()) throw std::runtime_error("Error: cannot commit db transaction for descriptors setup");
+}
+
+void CWallet::SetupPQDescriptorScriptPubKeyMans(WalletBatch& batch, bool replace_existing)
+{
+    AssertLockHeld(cs_wallet);
+
+    // Only the root of the seed is kept; the wpq() descriptors are its backup.
+    std::array<unsigned char, 32> seed;
+    GetStrongRandBytes(seed);
+    const std::optional<pq::hd::Node> root{pq::hd::RootFromSeed(seed)};
+    memory_cleanse(seed.data(), seed.size());
+    assert(root);
+    const uint32_t coin_type{Params().GetChainType() == ChainType::MAIN ? pq::hd::COIN_TYPE_MAINNET : pq::hd::COIN_TYPE_TEST};
+
+    for (bool internal : {false, true}) {
+        // When filling in missing descriptors, keep any already-active chain;
+        // when rotating (e.g. EncryptWallet, M4), install a fresh encrypted root
+        // while keeping the old SPKM inactive in m_spk_managers for signing.
+        if (!replace_existing && GetScriptPubKeyMan(OutputType::BECH32_PQ, internal)) continue;
+        auto spk_manager = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(*this, m_keypool_size));
+        if (IsCrypted()) {
+            if (IsLocked()) {
+                throw std::runtime_error(std::string(__func__) + ": Wallet is locked, cannot setup new descriptors");
+            }
+            if (!spk_manager->CheckDecryptionKey(vMasterKey) && !spk_manager->Encrypt(vMasterKey, &batch)) {
+                throw std::runtime_error(std::string(__func__) + ": Could not encrypt new descriptors");
+            }
+        }
+        spk_manager->SetupPQDescriptorGeneration(batch, *root, coin_type, internal);
+        uint256 id = spk_manager->GetID();
+        AddScriptPubKeyMan(id, std::move(spk_manager));
+        AddActiveScriptPubKeyManWithDb(batch, id, OutputType::BECH32_PQ, internal);
+    }
+}
+
+util::Result<void> CWallet::SetupMissingPQDescriptors(bool* created_out)
+{
+    AssertLockHeld(cs_wallet);
+
+    if (created_out) *created_out = false;
+    if (GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false) &&
+        GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true)) {
+        return {};
+    }
+    if (!IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
+        return util::Error{_("This wallet cannot hold post-quantum keys")};
+    }
+    if (IsLocked()) {
+        return util::Error{_("Error: Please enter the wallet passphrase with walletpassphrase first.")};
+    }
+
+    WalletBatch batch(GetDatabase());
+    if (!batch.TxnBegin()) return util::Error{_("Error: cannot create db transaction for descriptors setup")};
+    SetupPQDescriptorScriptPubKeyMans(batch, /*replace_existing=*/false);
+    if (!batch.TxnCommit()) throw std::runtime_error("Error: cannot commit db transaction for descriptors setup");
+    if (created_out) *created_out = true;
+    WalletLogPrintf("Added post-quantum descriptors. Back up the wallet again: earlier backups don't contain them.\n");
+    return {};
 }
 
 void CWallet::SetupDescriptorScriptPubKeyMans()
@@ -3920,6 +4314,9 @@ ScriptPubKeyMan* CWallet::AddWalletDescriptor(WalletDescriptor& desc, const Flat
     for (const auto& entry : signing_provider.keys) {
         const CKey& key = entry.second;
         spk_man->AddDescriptorKey(key, key.GetPubKey());
+    }
+    for (const auto& [node_id, node] : signing_provider.pq_nodes) {
+        spk_man->AddPQNode(node);
     }
 
     // Top up key pool, the manager will generate new scriptPubKeys internally

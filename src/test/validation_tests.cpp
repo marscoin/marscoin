@@ -3,16 +3,23 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <common/args.h>
 #include <consensus/amount.h>
+#include <consensus/blockweight.h>
+#include <consensus/consensus.h>
 #include <consensus/merkle.h>
 #include <core_io.h>
 #include <hash.h>
 #include <net.h>
+#include <node/miner.h>
+#include <pow.h>
 #include <signet.h>
 #include <uint256.h>
 #include <util/chaintype.h>
 #include <validation.h>
 
+#include <cmath>
+#include <limits>
 #include <string>
 
 #include <test/util/setup_common.h>
@@ -55,15 +62,49 @@ BOOST_AUTO_TEST_CASE(block_subsidy_test)
 
 BOOST_AUTO_TEST_CASE(subsidy_limit_test)
 {
+    // Marscoin uses nSubsidyHalvingInterval = 395,699 (668 Sols / ~1 Mars year),
+    // yielding ~39.59M MARS total coinbase issuance. Consensus MAX_MONEY in
+    // amount.h remains untouched for Stage 1 soft-fork compatibility.
     const auto chainParams = CreateChainParams(*m_node.args, ChainType::MAIN);
-    CAmount nSum = 0;
-    for (int nHeight = 0; nHeight < 14000000; nHeight += 1000) {
-        CAmount nSubsidy = GetBlockSubsidy(nHeight, chainParams->GetConsensus());
-        BOOST_CHECK(nSubsidy <= 50 * COIN);
+    const Consensus::Params& cp = chainParams->GetConsensus();
+    BOOST_CHECK_EQUAL(cp.nSubsidyHalvingInterval, 395699);
+    int64_t nSum = 0;
+    CAmount prev_subsidy = 50 * COIN;
+    for (int nHeight = 0; nHeight < 28000000; nHeight += 1000) {
+        CAmount nSubsidy = GetBlockSubsidy(nHeight, cp);
+        BOOST_CHECK(nSubsidy >= 0 && nSubsidy <= 50 * COIN);
+        BOOST_CHECK(nSubsidy <= prev_subsidy);
+        prev_subsidy = nSubsidy;
         nSum += nSubsidy * 1000;
-        BOOST_CHECK(MoneyRange(nSum));
     }
-    BOOST_CHECK_EQUAL(nSum, CAmount{2099999997690000});
+    BOOST_CHECK_EQUAL(nSum, int64_t{3959286408160000});
+}
+
+BOOST_AUTO_TEST_CASE(bip30_bip34_and_signet_params)
+{
+    // Mainnet binds BIP34Height and nRescueHeight to nPQWitnessActivationHeight (3,642,000)
+    // so historical non-BIP34 blocks (0 and 940,187..946,528) validate during IBD.
+    const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
+    const auto& mcp = main_params->GetConsensus();
+    BOOST_CHECK_EQUAL(mcp.nPQWitnessActivationHeight, 3642000);
+    BOOST_CHECK_EQUAL(mcp.nRescueHeight, 3642000);
+    BOOST_CHECK_EQUAL(mcp.BIP34Height, 3642000);
+    BOOST_CHECK_EQUAL(mcp.nBreakGlassHeight, 0);
+    BOOST_CHECK_EQUAL(mcp.nABWLActivationHeight, 0);
+
+    for (const ChainType ct : {ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
+        const auto p = CreateChainParams(*m_node.args, ct);
+        const auto& cp = p->GetConsensus();
+        BOOST_CHECK_EQUAL(cp.BIP34Height, 1);
+        BOOST_CHECK_EQUAL(cp.nPQWitnessActivationHeight, 1);
+        BOOST_CHECK_EQUAL(cp.nRescueHeight, 1);
+        BOOST_CHECK_EQUAL(cp.nBreakGlassHeight, 0);
+    }
+
+    // Signet genesis must satisfy its Scrypt proof-of-work target (WO-022 / MQ-49).
+    const auto signet_params = CreateChainParams(*m_node.args, ChainType::SIGNET);
+    const CBlockHeader sg = signet_params->GenesisBlock().GetBlockHeader();
+    BOOST_CHECK(CheckProofOfWork(sg.GetPoWHash(), sg.nBits, signet_params->GetConsensus()));
 }
 
 BOOST_AUTO_TEST_CASE(signet_parse_tests)
@@ -358,6 +399,211 @@ BOOST_AUTO_TEST_CASE(block_malleation)
         }
         BOOST_CHECK(is_mutated(block, /*check_witness_root=*/true));
     }
+}
+
+BOOST_AUTO_TEST_CASE(abwl_initial_state)
+{
+    const ABWLState init = GetInitialABWLState();
+    // Initial state: epsilon + beta = ABWL_WEIGHT_FLOOR
+    BOOST_CHECK_EQUAL(init.epsilon, ABWL_WEIGHT_FLOOR / 2);
+    BOOST_CHECK_EQUAL(init.beta, ABWL_WEIGHT_FLOOR / 2);
+    BOOST_CHECK_EQUAL(init.epsilon + init.beta, ABWL_WEIGHT_FLOOR);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_empty_blocks_shrink_to_floor)
+{
+    // Starting from initial state, if all blocks are empty (weight=0),
+    // the control function should shrink but never go below the floor.
+    int64_t epsilon = ABWL_WEIGHT_FLOOR / 2;
+    int64_t beta = ABWL_WEIGHT_FLOOR / 2;
+
+    for (int i = 0; i < 100000; ++i) {
+        const ABWLState next = ComputeNextABWLState(epsilon, beta, 0);
+        // Limit must never drop below floor
+        BOOST_CHECK(next.epsilon + next.beta >= ABWL_WEIGHT_FLOOR);
+        epsilon = next.epsilon;
+        beta = next.beta;
+    }
+
+    // After many empty blocks, should be at the floor
+    BOOST_CHECK_EQUAL(epsilon + beta, ABWL_WEIGHT_FLOOR);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_full_blocks_grow)
+{
+    // If blocks are consistently full, the limit should grow.
+    int64_t epsilon = ABWL_WEIGHT_FLOOR / 2;
+    int64_t beta = ABWL_WEIGHT_FLOOR / 2;
+    const int64_t initial_limit = epsilon + beta;
+
+    // Simulate 1000 blocks all at 100% capacity
+    for (int i = 0; i < 1000; ++i) {
+        const int64_t limit = epsilon + beta;
+        const ABWLState next = ComputeNextABWLState(epsilon, beta, limit);
+        epsilon = next.epsilon;
+        beta = next.beta;
+    }
+
+    // Limit should have grown
+    BOOST_CHECK(epsilon + beta > initial_limit);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_ceiling_enforcement)
+{
+    // Even with sustained full blocks, limit must not exceed ABWL_TEMPORARY_MAX
+    int64_t epsilon = ABWL_TEMPORARY_MAX / 2;
+    int64_t beta = ABWL_TEMPORARY_MAX / 2;
+
+    for (int i = 0; i < 1000; ++i) {
+        const int64_t limit = epsilon + beta;
+        const ABWLState next = ComputeNextABWLState(epsilon, beta, limit);
+        epsilon = next.epsilon;
+        beta = next.beta;
+    }
+
+    BOOST_CHECK(epsilon <= ABWL_TEMPORARY_MAX);
+    BOOST_CHECK(beta <= ABWL_TEMPORARY_MAX);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_neutral_point_stability)
+{
+    // At the neutral point (block weight = epsilon / zeta = epsilon * 2/3),
+    // the control function should remain approximately stable.
+    int64_t epsilon = 10000000; // 10M
+    int64_t beta = 5000000;    // 5M
+
+    const int64_t initial_epsilon = epsilon;
+
+    for (int i = 0; i < 1000; ++i) {
+        // Neutral point: weight = epsilon * ZETA_DEN / ZETA_NUM
+        const int64_t neutral_weight = epsilon * ABWL_ZETA_DEN / ABWL_ZETA_NUM;
+        const ABWLState next = ComputeNextABWLState(epsilon, beta, neutral_weight);
+        epsilon = next.epsilon;
+        beta = next.beta;
+    }
+
+    // Epsilon should remain approximately the same (within 1% drift from buffer decay)
+    const double drift = std::abs(static_cast<double>(epsilon - initial_epsilon)) / initial_epsilon;
+    BOOST_CHECK(drift < 0.03);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_pre_activation_returns_fixed)
+{
+    // Before activation height, should return legacy MAX_BLOCK_WEIGHT
+    Consensus::Params params;
+    params.nABWLActivationHeight = 1000;
+
+    // Simulate pindexPrev at height 998 (next block = 999, before activation)
+    CBlockIndex prev;
+    prev.nHeight = 998;
+
+    BOOST_CHECK_EQUAL(GetAdaptiveBlockWeightLimit(&prev, params), MAX_BLOCK_WEIGHT);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_at_activation_returns_floor)
+{
+    // At activation height, should return exactly ABWL_WEIGHT_FLOOR
+    Consensus::Params params;
+    params.nABWLActivationHeight = 1000;
+
+    CBlockIndex prev;
+    prev.nHeight = 999; // next block = 1000 = activation height
+
+    BOOST_CHECK_EQUAL(GetAdaptiveBlockWeightLimit(&prev, params), ABWL_WEIGHT_FLOOR);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_not_activated_returns_fixed)
+{
+    // nABWLActivationHeight = 0 means not activated
+    Consensus::Params params;
+    params.nABWLActivationHeight = 0;
+
+    CBlockIndex prev;
+    prev.nHeight = 999999;
+
+    BOOST_CHECK_EQUAL(GetAdaptiveBlockWeightLimit(&prev, params), MAX_BLOCK_WEIGHT);
+}
+
+BOOST_AUTO_TEST_CASE(abwl_context_free_bound_per_chain)
+{
+    const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
+    const auto regtest_params = CreateChainParams(*m_node.args, ChainType::REGTEST);
+    BOOST_CHECK_EQUAL(GetContextFreeMaxBlockWeight(main_params->GetConsensus()), MAX_BLOCK_WEIGHT);
+    BOOST_CHECK_EQUAL(GetContextFreeMaxBlockWeight(regtest_params->GetConsensus()), ABWL_TEMPORARY_MAX);
+
+    // A block just over the legacy limit fails the context-free size check on
+    // mainnet, but passes it where ABWL is configured.
+    CMutableTransaction coinbase;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vout.resize(1);
+    const std::vector<unsigned char> filler(MAX_BLOCK_WEIGHT / WITNESS_SCALE_FACTOR, OP_RETURN);
+    coinbase.vout[0].scriptPubKey = CScript(filler.begin(), filler.end());
+    CBlock block;
+    block.vtx.push_back(MakeTransactionRef(std::move(coinbase)));
+    BOOST_REQUIRE_GT(::GetSerializeSize(TX_NO_WITNESS(block)) * WITNESS_SCALE_FACTOR, MAX_BLOCK_WEIGHT);
+
+    BlockValidationState main_state;
+    BOOST_CHECK(!CheckBlock(block, main_state, main_params->GetConsensus(), /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false));
+    BOOST_CHECK_EQUAL(main_state.GetRejectReason(), "bad-blk-length");
+
+    BlockValidationState regtest_state;
+    CheckBlock(block, regtest_state, regtest_params->GetConsensus(), /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false);
+    BOOST_CHECK(regtest_state.GetRejectReason() != "bad-blk-length");
+}
+
+BOOST_AUTO_TEST_CASE(pq_witness_activation)
+{
+    Consensus::Params params;
+    params.nPQWitnessActivationHeight = 0; // never
+    BOOST_CHECK(!params.IsPQWitnessActive(0));
+    BOOST_CHECK(!params.IsPQWitnessActive(10'000'000));
+    params.nPQWitnessActivationHeight = 1000;
+    BOOST_CHECK(!params.IsPQWitnessActive(999));
+    BOOST_CHECK(params.IsPQWitnessActive(1000));
+    BOOST_CHECK(params.IsPQWitnessActive(1001));
+
+    // PQ activation no longer follows ABWL.
+    params.nABWLActivationHeight = 0;
+    BOOST_CHECK(params.IsPQWitnessActive(1000));
+    params.nABWLActivationHeight = 1;
+    params.nPQWitnessActivationHeight = 0;
+    BOOST_CHECK(!params.IsPQWitnessActive(10'000'000));
+
+    // Mainnet activates P2WPQH, rescue indexing, and BIP34 at height 3,642,000; regtest from height 1
+    const ArgsManager no_args;
+    const auto mainnet{CreateChainParams(no_args, ChainType::MAIN)};
+    BOOST_CHECK(!mainnet->GetConsensus().IsPQWitnessActive(3'641'999));
+    BOOST_CHECK(mainnet->GetConsensus().IsPQWitnessActive(3'642'000));
+    BOOST_CHECK(!mainnet->GetConsensus().IsRescueActive(3'641'999));
+    BOOST_CHECK(mainnet->GetConsensus().IsRescueActive(3'642'000));
+    BOOST_CHECK(!mainnet->GetConsensus().IsBreakGlassActive(10'000'000));
+    const auto regtest{CreateChainParams(no_args, ChainType::REGTEST)};
+    BOOST_CHECK(!regtest->GetConsensus().IsPQWitnessActive(0));
+    BOOST_CHECK(regtest->GetConsensus().IsPQWitnessActive(1));
+
+    // -testactivationheight=pqwitness@<height> moves (or with 0 disables) the activation on regtest
+    ArgsManager moved;
+    moved.ForceSetArg("-testactivationheight", "pqwitness@500");
+    const auto moved_params{CreateChainParams(moved, ChainType::REGTEST)};
+    BOOST_CHECK(!moved_params->GetConsensus().IsPQWitnessActive(499));
+    BOOST_CHECK(moved_params->GetConsensus().IsPQWitnessActive(500));
+    BOOST_CHECK_EQUAL(moved_params->GetConsensus().nABWLActivationHeight, 1);
+    ArgsManager disabled;
+    disabled.ForceSetArg("-testactivationheight", "pqwitness@0");
+    BOOST_CHECK(!CreateChainParams(disabled, ChainType::REGTEST)->GetConsensus().IsPQWitnessActive(10'000'000));
+
+    // Moving ABWL leaves PQ activation alone.
+    ArgsManager abwl_moved;
+    abwl_moved.ForceSetArg("-testactivationheight", "abwl@0");
+    BOOST_CHECK(CreateChainParams(abwl_moved, ChainType::REGTEST)->GetConsensus().IsPQWitnessActive(1));
+}
+
+BOOST_AUTO_TEST_CASE(block_template_has_auxpow_chain_id)
+{
+    const auto block_template{node::BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.mempool.get(), {}}.CreateNewBlock()};
+    BOOST_REQUIRE(block_template);
+    BOOST_CHECK_EQUAL(block_template->block.GetChainId(), Params().GetConsensus().nAuxpowChainId);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

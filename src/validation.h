@@ -18,6 +18,7 @@
 #include <kernel/chainstatemanager_opts.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <node/blockstorage.h>
+#include <node/rescue_db.h>
 #include <policy/feerate.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
@@ -526,6 +527,11 @@ protected:
     //! Manages the UTXO set, which is a reflection of the contents of `m_chain`.
     std::unique_ptr<CoinsViews> m_coins_views;
 
+    //! Manages the Emergency Rescue commitment index and undo records (WO-013 / MQ-36).
+    std::unique_ptr<node::RescueDB> m_rescue_db;
+    size_t m_rescue_db_cache_bytes{0};
+    bool m_rescue_db_in_memory{false};
+
     //! This toggle exists for use when doing background validation for UTXO
     //! snapshots.
     //!
@@ -645,10 +651,30 @@ public:
     }
 
     //! Destructs all objects related to accessing the UTXO set.
-    void ResetCoinsViews() { m_coins_views.reset(); }
+    void ResetCoinsViews()
+    {
+        m_coins_views.reset();
+        m_rescue_db.reset();
+    }
 
     //! Does this chainstate have a UTXO set attached?
     bool HasCoinsViews() const { return (bool)m_coins_views; }
+
+    //! Access the Emergency Rescue commitment index (may be null before InitCoinsDB).
+    node::RescueDB* GetRescueDB() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        AssertLockHeld(::cs_main);
+        return m_rescue_db.get();
+    }
+
+    //! Reconcile m_rescue_db with m_chain.Tip() after startup/crash recovery.
+    bool SyncRescueDB() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    //! Wipe and recreate m_rescue_db cleanly (used when CoinsDB is empty after a pre-flush crash).
+    void WipeRescueDB() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    //! Minimum block height indexed in this chainstate's m_rescue_db (accounts for AssumeUTXO base).
+    int GetRescueIndexMinHeight() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     //! The cache size of the on-disk coins view.
     size_t m_coinsdb_cache_size_bytes{0};
@@ -715,7 +741,8 @@ public:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                      CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+                      CCoinsViewCache& view, bool fJustCheck = false,
+                      rescue::RescueBlockDelta* rescue_delta_out = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // Apply the effects of a block disconnection on the UTXO set.
     bool DisconnectTip(BlockValidationState& state, DisconnectedBlockTransactions* disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);

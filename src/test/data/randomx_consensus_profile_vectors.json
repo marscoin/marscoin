@@ -1,0 +1,26 @@
+[
+  {
+    "profile": "v1",
+    "upstream_repo": "tevador/RandomX",
+    "upstream_tag": "v2.0",
+    "upstream_commit": "e0db3c4a8de36d77f50c12f7099bc37401cab88c",
+    "required_flags": [
+      "RANDOMX_FLAG_V2"
+    ],
+    "activation": "scaffold-only"
+  },
+  {
+    "name": "wrapper_vector_1",
+    "seed_key": "mars-seed-epoch-0001",
+    "input": "block-header-sample-0001",
+    "deterministic": true,
+    "expected_hash_hex": "computed-at-runtime"
+  },
+  {
+    "name": "wrapper_vector_2",
+    "seed_key": "mars-seed-epoch-0002",
+    "input": "block-header-sample-0002",
+    "deterministic": true,
+    "expected_hash_hex": "computed-at-runtime"
+  }
+]

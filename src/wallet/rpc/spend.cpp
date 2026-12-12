@@ -573,10 +573,19 @@ CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransact
             if (options.exists("changeAddress") || options.exists("change_address")) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both change address and address type options");
             }
-            if (std::optional<OutputType> parsed = ParseOutputType(options["change_type"].get_str())) {
+            const std::string change_type_str = options["change_type"].get_str();
+            if (change_type_str == FormatOutputType(OutputType::BECH32_PQ)) {
+                if (!wallet.IsPQActive()) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Cannot use bech32-pq change before post-quantum consensus activation");
+                }
+                if (!wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has no post-quantum change descriptor");
+                }
+                coinControl.m_change_type.emplace(OutputType::BECH32_PQ);
+            } else if (std::optional<OutputType> parsed = ParseOutputType(change_type_str)) {
                 coinControl.m_change_type.emplace(parsed.value());
             } else {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown change type '%s'", options["change_type"].get_str()));
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown change type '%s'", change_type_str));
             }
         }
 
@@ -1457,6 +1466,16 @@ RPCHelpMan sendall()
 
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"], rbf)};
             LOCK(pwallet->cs_wallet);
+
+            // Guard sendall against creating pre-activation anyone-can-spend P2WPQH outputs (P3-H1).
+            if (!pwallet->IsPQActive()) {
+                for (const CTxOut& txout : rawTx.vout) {
+                    CTxDestination out_dest;
+                    if (ExtractDestination(txout.scriptPubKey, out_dest) && std::holds_alternative<WitnessV2PQ>(out_dest)) {
+                        throw JSONRPCError(RPC_WALLET_ERROR, "Cannot send to a post-quantum (witness v2) address: these outputs are not enforced by consensus on this chain yet, so anyone could spend them");
+                    }
+                }
+            }
 
             CAmount total_input_value(0);
             bool send_max{options.exists("send_max") ? options["send_max"].get_bool() : false};

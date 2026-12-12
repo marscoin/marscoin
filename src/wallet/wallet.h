@@ -303,6 +303,13 @@ private:
 
     bool Unlock(const CKeyingMaterial& vMasterKeyIn);
 
+    //! Read every unencrypted post-quantum key record.
+    bool ReadPlaintextPQKeys(std::vector<std::pair<uint256, PQKeyData>>& keys) const;
+    //! Replace unencrypted post-quantum key records with records encrypted under master_key.
+    bool EncryptPQKeys(const CKeyingMaterial& master_key,
+                       const std::vector<std::pair<uint256, PQKeyData>>& keys,
+                       WalletBatch& batch) const;
+
     std::atomic<bool> fAbortRescan{false};
     std::atomic<bool> fScanningWallet{false}; // controlled by WalletRescanReserver
     std::atomic<bool> m_attaching_chain{false};
@@ -488,6 +495,10 @@ public:
     std::map<CTxDestination, CAddressBookData> m_address_book GUARDED_BY(cs_wallet);
     const CAddressBookData* FindAddressBookEntry(const CTxDestination&, bool allow_change = false) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
+    /** In-memory cache of pre-HD standalone pqkey/cpqkey witness v2 programs loaded
+     *  once at wallet open so IsMine() performs zero database reads (WO-019 / MQ-23). */
+    std::set<uint256> m_cached_pq_programs GUARDED_BY(cs_wallet);
+
     /** Set of Coins owned by this wallet that we won't try to spend from. A
      * Coin may be locked if it has already been used to fund a transaction
      * that hasn't confirmed yet. We wouldn't consider the Coin spent already,
@@ -561,6 +572,10 @@ public:
     //! Upgrade DescriptorCaches
     void UpgradeDescriptorCache() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
+    //! Encrypt any unencrypted post-quantum key records left in an encrypted wallet
+    //! (for example, keys created by an earlier build). Requires the wallet to be unlocked.
+    void UpgradePlaintextPQKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     bool LoadMinVersion(int nVersion) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { AssertLockHeld(cs_wallet); nWalletVersion = nVersion; return true; }
 
     //! Marks destination as previously spent.
@@ -579,6 +594,23 @@ public:
     bool Unlock(const SecureString& strWalletPassphrase);
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
     bool EncryptWallet(const SecureString& strWalletPassphrase);
+
+    //! Whether consensus verifies post-quantum witness v2 spends in the next block.
+    //! While it does not, outputs to mars1z addresses can be spent by anyone, so
+    //! the wallet refuses to create PQ addresses, send to them, or sign PQ inputs.
+    bool IsPQActive() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Store a new post-quantum keypair. The secret key is encrypted with the
+    //! wallet master key if the wallet is encrypted, which requires it to be unlocked.
+    bool AddPQKey(const uint256& program, uint8_t param_set_id,
+                  const std::vector<unsigned char>& pubkey,
+                  const std::vector<unsigned char>& privkey) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Whether the wallet holds a standalone post-quantum key for this witness v2 program (0 DB reads).
+    bool HavePQKey(const uint256& program) const;
+    //! Record a standalone pqkey/cpqkey witness v2 program in the in-memory cache at wallet load.
+    void CachePQKeyProgram(const uint256& program) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Fetch a post-quantum keypair, decrypting it if needed. Fails if the key is
+    //! encrypted and the wallet is locked.
+    bool GetPQKey(const uint256& program, PQKeyData& key) const;
 
     void GetKeyBirthTimes(std::map<CKeyID, int64_t> &mapKeyBirth) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     unsigned int ComputeTimeSmart(const CWalletTx& wtx, bool rescanning_old_block) const;
@@ -635,7 +667,7 @@ public:
     bool ShouldResend() const;
     void ResubmitWalletTransactions(bool relay, bool force);
 
-    OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;
+    OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /** Fetch the inputs and sign with SIGHASH_ALL. */
     bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1020,6 +1052,16 @@ public:
     //! Create new DescriptorScriptPubKeyMans and add them to the wallet
     void SetupDescriptorScriptPubKeyMans(const CExtKey& master_key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void SetupDescriptorScriptPubKeyMans() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    //! Set up active wpq() descriptors for receiving and change, below the root
+    //! of a fresh random seed (doc/quantum-pq-key-derivation-v1.md, section 5.1).
+    //! When replace_existing is true (e.g., on EncryptWallet), rotates active
+    //! wpq() descriptors to a fresh root while keeping prior SPKMs inactive for signing.
+    void SetupPQDescriptorScriptPubKeyMans(WalletBatch& batch, bool replace_existing = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Set up wpq() descriptors in a wallet created before it had them. Does
+    //! nothing if the wallet already has active external and internal ones.
+    //! If created_out is non-null, sets *created_out = true iff new descriptors were created.
+    util::Result<void> SetupMissingPQDescriptors(bool* created_out = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Return the DescriptorScriptPubKeyMan for a WalletDescriptor if it is already in the wallet
     DescriptorScriptPubKeyMan* GetDescriptorScriptPubKeyMan(const WalletDescriptor& desc) const;

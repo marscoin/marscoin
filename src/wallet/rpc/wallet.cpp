@@ -5,19 +5,33 @@
 
 #include <config/bitcoin-config.h> // IWYU pragma: keep
 
+#include <consensus/validation.h>
 #include <core_io.h>
+#include <crypto/pq_sphincs.h>
+#include <crypto/sha256.h>
 #include <key_io.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
+#include <script/solver.h>
+#include <support/cleanse.h>
 #include <util/translation.h>
+#include <wallet/coincontrol.h>
 #include <wallet/context.h>
+#include <wallet/fees.h>
+#include <wallet/quantum_migration.h>
 #include <wallet/receive.h>
 #include <wallet/rpc/wallet.h>
 #include <wallet/rpc/util.h>
+#include <wallet/spend.h>
 #include <wallet/wallet.h>
 #include <wallet/walletutil.h>
 
+#include <algorithm>
+#include <cmath>
 #include <optional>
+#include <set>
 
 #include <univalue.h>
 
@@ -141,6 +155,296 @@ static RPCHelpMan getwalletinfo()
 
     AppendLastProcessedBlock(obj, *pwallet);
     return obj;
+},
+    };
+}
+
+static RPCHelpMan getquantummigrationstatus()
+{
+    return RPCHelpMan{"getquantummigrationstatus",
+                "Returns real-time post-quantum UTXO migration accounting for this wallet (WO-017 / MQ-24b).\n"
+                "Classifies spendable (and immature coinbase) wallet outputs into post-quantum (P2WPQH),\n"
+                "legacy exposed (P2PK, bare multisig, P2TR, or reused hashed scripts seen spent by this wallet),\n"
+                "and legacy hashed (never seen spent by this wallet). This RPC is read-only.\n",
+                {},
+                RPCResult{
+                    RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::STR, "walletname", "the wallet name"},
+                        {RPCResult::Type::BOOL, "migration_enabled", "whether P2WPQH witness v2 consensus is active at tip"},
+                        {RPCResult::Type::BOOL, "is_descriptor_wallet", "whether this wallet supports wpq() HD descriptors"},
+                        {RPCResult::Type::BOOL, "has_pq_descriptors", "whether this wallet already holds active external and internal wpq() descriptors"},
+                        {RPCResult::Type::STR, "phase", "\"inactive\", \"active\", or \"migrated\""},
+                        {RPCResult::Type::NUM, "txcount", "wallet transaction count"},
+                        {RPCResult::Type::OBJ, "balances", "balance snapshot", {
+                            {RPCResult::Type::STR_AMOUNT, "trusted", "trusted spendable balance"},
+                            {RPCResult::Type::STR_AMOUNT, "untrusted_pending", "pending balance"},
+                            {RPCResult::Type::STR_AMOUNT, "immature", "immature coinbase balance"},
+                            {RPCResult::Type::STR_AMOUNT, "watchonly_trusted", "trusted watch-only balance"},
+                        }},
+                        {RPCResult::Type::STR_AMOUNT, "pq_balance", "total balance in P2WPQH (witness v2) outputs"},
+                        {RPCResult::Type::NUM, "pq_utxo_count", "number of P2WPQH outputs"},
+                        {RPCResult::Type::STR_AMOUNT, "legacy_exposed_balance", "balance in legacy outputs known exposed at rest or via reuse"},
+                        {RPCResult::Type::NUM, "legacy_exposed_utxo_count", "number of legacy exposed outputs"},
+                        {RPCResult::Type::STR_AMOUNT, "legacy_hashed_balance", "balance in legacy hashed outputs with no prior spend known to this wallet"},
+                        {RPCResult::Type::NUM, "legacy_hashed_utxo_count", "number of legacy hashed outputs"},
+                        {RPCResult::Type::BOOL, "exposure_is_lower_bound", "always true: externally spent or leaked-xpub addresses may also be exposed"},
+                        {RPCResult::Type::STR_AMOUNT, "migrated_balance", "alias for pq_balance"},
+                        {RPCResult::Type::STR_AMOUNT, "remaining_legacy_balance", "legacy_exposed_balance + legacy_hashed_balance"},
+                        {RPCResult::Type::STR, "recommended_next_action", "operator guidance for current wallet state"},
+                    }
+                },
+                RPCExamples{
+                    HelpExampleCli("getquantummigrationstatus", "")
+            + HelpExampleRpc("getquantummigrationstatus", "")
+                },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    const std::shared_ptr<const CWallet> pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return UniValue::VNULL;
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    LOCK(pwallet->cs_wallet);
+
+    const auto st = GetQuantumMigrationStatus(*pwallet);
+
+    UniValue balances(UniValue::VOBJ);
+    balances.pushKV("trusted", ValueFromAmount(st.balance_trusted));
+    balances.pushKV("untrusted_pending", ValueFromAmount(st.balance_untrusted_pending));
+    balances.pushKV("immature", ValueFromAmount(st.balance_immature));
+    balances.pushKV("watchonly_trusted", ValueFromAmount(st.balance_watchonly_trusted));
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("walletname", st.wallet_name);
+    result.pushKV("migration_enabled", st.migration_enabled);
+    result.pushKV("is_descriptor_wallet", st.is_descriptor_wallet);
+    result.pushKV("has_pq_descriptors", st.has_pq_descriptors);
+    result.pushKV("phase", st.phase);
+    result.pushKV("txcount", st.tx_count);
+    result.pushKV("balances", std::move(balances));
+    result.pushKV("pq_balance", ValueFromAmount(st.pq_balance));
+    result.pushKV("pq_utxo_count", st.pq_utxo_count);
+    result.pushKV("legacy_exposed_balance", ValueFromAmount(st.legacy_exposed_balance));
+    result.pushKV("legacy_exposed_utxo_count", st.legacy_exposed_utxo_count);
+    result.pushKV("legacy_hashed_balance", ValueFromAmount(st.legacy_hashed_balance));
+    result.pushKV("legacy_hashed_utxo_count", st.legacy_hashed_utxo_count);
+    result.pushKV("exposure_is_lower_bound", st.exposure_is_lower_bound);
+    result.pushKV("migrated_balance", ValueFromAmount(st.pq_balance));
+    result.pushKV("remaining_legacy_balance", ValueFromAmount(st.remaining_legacy_balance));
+    result.pushKV("recommended_next_action", st.recommended_next_action);
+    return result;
+},
+    };
+}
+
+static RPCHelpMan migratetopq()
+{
+    return RPCHelpMan{"migratetopq",
+                "Sweeps spendable legacy wallet UTXOs into fresh P2WPQH (witness v2, mars1z...) addresses\n"
+                "in auto-batched transactions staying within max_tx_weight (default 400,000 WU) (WO-017 / MQ-24b).\n"
+                "Each batch pays to a distinct freshly derived wpq() receiving address (zero address reuse).\n"
+                "Defaults to dry_run=true for safe previewing before signing and broadcasting.\n"
+                + HELP_REQUIRING_PASSPHRASE,
+                {
+                    {"mode", RPCArg::Type::STR, RPCArg::Default{"exposed_first"}, "Selection mode: \"exposed_first\" (only exposed UTXOs if any exist), \"all\" (all legacy UTXOs, exposed batches first), or \"hashed_only\"."},
+                    {"dry_run", RPCArg::Type::BOOL, RPCArg::Default{true}, "If true, plan batches and estimate fees without deriving addresses, signing, or broadcasting."},
+                    {"fee_rate", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"wallet minimum fee rate"}, "Fee rate in sat/vB."},
+                    {"max_tx_weight", RPCArg::Type::NUM, RPCArg::Default{int64_t{MAX_STANDARD_TX_WEIGHT}}, "Maximum transaction weight per batch in weight units (4000..400000)."},
+                },
+                RPCResult{
+                    RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::BOOL, "dry_run", "whether transactions were only planned (not broadcast)"},
+                        {RPCResult::Type::STR, "mode", "effective migration mode"},
+                        {RPCResult::Type::NUM, "fee_rate_sat_vb", "fee rate applied (sat/vB)"},
+                        {RPCResult::Type::NUM, "max_tx_weight", "weight limit per batch (WU)"},
+                        {RPCResult::Type::NUM, "tx_count", "number of planned or broadcast batch transactions"},
+                        {RPCResult::Type::NUM, "total_inputs", "total legacy inputs included across all batches"},
+                        {RPCResult::Type::NUM, "skipped_dust_inputs", "inputs skipped because batch value would not cover fees + dust"},
+                        {RPCResult::Type::STR_AMOUNT, "total_input_value", "sum of included input values"},
+                        {RPCResult::Type::STR_AMOUNT, "total_fee", "estimated (dry_run) or actual total fee"},
+                        {RPCResult::Type::STR_AMOUNT, "total_output_value", "total value arriving in P2WPQH outputs"},
+                        {RPCResult::Type::NUM, "estimated_signing_seconds", "rough signing time estimate (~0.01s/legacy input)"},
+                        {RPCResult::Type::BOOL, "created_new_pq_root", "true if this call generated fresh random wpq() descriptors that require a new wallet backup"},
+                        {RPCResult::Type::STR, "backup_warning", /*optional=*/true, "present when a new PQ root will be or was created; earlier wallet backups do not contain these keys"},
+                        {RPCResult::Type::ARR, "batches", "per-batch details", {
+                            {RPCResult::Type::OBJ, "", "", {
+                                {RPCResult::Type::STR, "exposure_class", "\"exposed\", \"hashed\", or \"mixed\""},
+                                {RPCResult::Type::NUM, "input_count", "number of inputs in this batch"},
+                                {RPCResult::Type::STR_AMOUNT, "input_value", "sum of inputs in this batch"},
+                                {RPCResult::Type::STR_AMOUNT, "fee", "estimated or actual fee"},
+                                {RPCResult::Type::STR_AMOUNT, "output_value", "value sent to fresh P2WPQH address"},
+                                {RPCResult::Type::NUM, "weight", "estimated (dry_run) or actual tx weight (WU)"},
+                                {RPCResult::Type::STR, "destination", /*optional=*/true, "fresh P2WPQH address (omitted on dry_run)"},
+                                {RPCResult::Type::STR_HEX, "txid", /*optional=*/true, "broadcast txid (omitted on dry_run)"},
+                            }},
+                        }},
+                    }
+                },
+                RPCExamples{
+                    HelpExampleCli("migratetopq", "")
+            + HelpExampleCli("migratetopq", "\"exposed_first\" false")
+            + HelpExampleCli("migratetopq", "\"all\" false 10 400000")
+            + HelpExampleRpc("migratetopq", "\"all\", true")
+                },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return UniValue::VNULL;
+
+    const std::string mode = request.params[0].isNull() ? "exposed_first" : request.params[0].get_str();
+    const bool dry_run = request.params[1].isNull() ? true : request.params[1].get_bool();
+    std::optional<CFeeRate> custom_fee_rate;
+    if (!request.params[2].isNull()) {
+        custom_fee_rate = CFeeRate{AmountFromValue(request.params[2], /*decimals=*/3)};
+    }
+    const int64_t max_tx_weight = request.params[3].isNull() ? int64_t{MAX_STANDARD_TX_WEIGHT} : request.params[3].getInt<int64_t>();
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    LOCK(pwallet->cs_wallet);
+
+    const auto outcome = ExecuteQuantumMigration(*pwallet, mode, dry_run, custom_fee_rate, max_tx_weight);
+    if (!outcome) {
+        switch (outcome.error) {
+        case QuantumMigrationError::INVALID_PARAMETER:
+            throw JSONRPCError(RPC_INVALID_PARAMETER, outcome.error_message);
+        case QuantumMigrationError::UNLOCK_NEEDED:
+            throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, outcome.error_message);
+        case QuantumMigrationError::KEYPOOL_RAN_OUT:
+            throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, outcome.error_message);
+        case QuantumMigrationError::INSUFFICIENT_FUNDS:
+            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, outcome.error_message);
+        case QuantumMigrationError::WALLET_ERROR:
+        case QuantumMigrationError::NONE:
+            throw JSONRPCError(RPC_WALLET_ERROR, outcome.error_message);
+        }
+    }
+
+    const auto& mr = outcome.result;
+    UniValue batches_arr(UniValue::VARR);
+    for (const auto& b : mr.batches) {
+        UniValue bobj(UniValue::VOBJ);
+        bobj.pushKV("exposure_class", b.exposure_class);
+        bobj.pushKV("input_count", b.input_count);
+        bobj.pushKV("input_value", ValueFromAmount(b.input_value));
+        bobj.pushKV("fee", ValueFromAmount(b.fee));
+        bobj.pushKV("output_value", ValueFromAmount(b.output_value));
+        bobj.pushKV("weight", b.weight);
+        if (b.destination.has_value()) {
+            bobj.pushKV("destination", *b.destination);
+        }
+        if (b.txid.has_value()) {
+            bobj.pushKV("txid", *b.txid);
+        }
+        batches_arr.push_back(std::move(bobj));
+    }
+
+    UniValue res(UniValue::VOBJ);
+    res.pushKV("dry_run", mr.dry_run);
+    res.pushKV("mode", mr.mode);
+    res.pushKV("fee_rate_sat_vb", mr.fee_rate_sat_vb);
+    res.pushKV("max_tx_weight", mr.max_tx_weight);
+    res.pushKV("tx_count", mr.tx_count);
+    res.pushKV("total_inputs", mr.total_inputs);
+    res.pushKV("skipped_dust_inputs", mr.skipped_dust_inputs);
+    res.pushKV("total_input_value", ValueFromAmount(mr.total_input_value));
+    res.pushKV("total_fee", ValueFromAmount(mr.total_fee));
+    res.pushKV("total_output_value", ValueFromAmount(mr.total_output_value));
+    res.pushKV("estimated_signing_seconds", mr.estimated_signing_seconds);
+    res.pushKV("created_new_pq_root", mr.created_new_pq_root);
+    if (!mr.backup_warning.empty()) {
+        res.pushKV("backup_warning", mr.backup_warning);
+    }
+    res.pushKV("batches", std::move(batches_arr));
+    return res;
+},
+    };
+}
+
+static RPCHelpMan getnewpqaddress()
+{
+    return RPCHelpMan{"getnewpqaddress",
+                "Returns a new mars1z... (witness v2) address with an SLH-DSA (FIPS 205) post-quantum key.\n"
+                "Descriptor wallets derive the key from their wpq() descriptor (doc/quantum-pq-key-derivation-v1.md),\n"
+                "so a backup of the descriptors restores it. A wallet created before it had wpq() descriptors\n"
+                "gets them on the first call, which needs the wallet unlocked; back it up again afterwards.\n"
+                "A locked wallet hands out keys derived earlier but can't derive more.\n"
+                "Only available on chains where consensus verifies witness v2 spends; elsewhere\n"
+                "coins sent to such an address could be spent by anyone.\n"
+                + HELP_REQUIRING_PASSPHRASE,
+                {
+                    {"label", RPCArg::Type::STR, RPCArg::Default{""}, "An optional label for the address."},
+                },
+                RPCResult{
+                    RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::STR, "address", "the new mars1z... post-quantum address"},
+                        {RPCResult::Type::STR_HEX, "pubkey", "the SPHINCS+ public key (hex)"},
+                        {RPCResult::Type::STR, "parameter_set", "the SPHINCS+ parameter set name"},
+                        {RPCResult::Type::STR_HEX, "program", "the witness v2 program (SHA256 commitment)"},
+                        {RPCResult::Type::STR, "warning", /*optional=*/true, "set when this call added the wallet's wpq() descriptors: earlier backups don't contain them"},
+                    }
+                },
+                RPCExamples{
+                    HelpExampleCli("getnewpqaddress", "")
+            + HelpExampleCli("getnewpqaddress", "\"my-pq-label\"")
+            + HelpExampleRpc("getnewpqaddress", "")
+                },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return UniValue::VNULL;
+
+    // Make sure the activation check below sees the current tip
+    pwallet->BlockUntilSyncedToCurrentChain();
+
+    const std::string label{LabelFromValue(request.params[0])};
+    {
+        LOCK(pwallet->cs_wallet);
+        if (!pwallet->IsPQActive()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum addresses are disabled: witness v2 spends are not enforced by consensus on this chain yet, so coins sent to them could be spent by anyone");
+        }
+        if (pwallet->IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)) {
+            bool added_descriptors{false};
+            if (!pwallet->GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/false)) {
+                EnsureWalletIsUnlocked(*pwallet);
+                if (const auto res{pwallet->SetupMissingPQDescriptors()}; !res) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+                }
+                added_descriptors = true;
+            }
+            const auto op_dest{pwallet->GetNewDestination(OutputType::BECH32_PQ, label)};
+            if (!op_dest) {
+                // The keys derived ahead are used up, and deriving more needs the PQ HD node.
+                if (pwallet->IsLocked()) EnsureWalletIsUnlocked(*pwallet);
+                throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, util::ErrorString(op_dest).original);
+            }
+            const WitnessV2PQ* pq_dest{std::get_if<WitnessV2PQ>(&*op_dest)};
+            CHECK_NONFATAL(pq_dest);
+            uint256 program;
+            std::copy(pq_dest->begin(), pq_dest->end(), program.begin());
+            uint8_t param_set_id{0};
+            std::vector<unsigned char> pubkey, privkey;
+            const auto provider{pwallet->GetSolvingProvider(GetScriptForDestination(*op_dest))};
+            CHECK_NONFATAL(provider && provider->GetPQKey(program, param_set_id, pubkey, privkey));
+            CHECK_NONFATAL(pq::sphincs::IsSupportedParameterSet(param_set_id));
+
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("address", EncodeDestination(*op_dest));
+            result.pushKV("pubkey", HexStr(pubkey));
+            result.pushKV("parameter_set", pq::sphincs::ParameterSetName(static_cast<pq::sphincs::ParameterSet>(param_set_id)));
+            result.pushKV("program", HexStr(program));
+            if (added_descriptors) {
+                result.pushKV("warning", "Post-quantum keys were added to this wallet. Back it up again: earlier backups don't contain them.");
+            }
+            return result;
+        }
+        // Legacy (BDB) wallets cannot derive backed-up wpq() HD keys (D-11 / WO-019 / MQ-23).
+        // Existing pre-upgrade standalone pqkey/cpqkey records remain spendable.
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "Legacy wallets cannot generate new post-quantum addresses (descriptor wallet required). "
+            "Run `migratewallet` to convert this wallet to a descriptor wallet, then call `getnewpqaddress` again. "
+            "Any existing pre-upgrade standalone PQ keys remain spendable.");
+    }
 },
     };
 }
@@ -1101,6 +1405,11 @@ RPCHelpMan abortrescan();
 // auxpow
 RPCHelpMan getauxblock();
 
+// rescue (WO-015)
+RPCHelpMan buildrescueplan();
+RPCHelpMan postrescuecommitment();
+RPCHelpMan broadcastrescuereveal();
+
 Span<const CRPCCommand> GetWalletRPCCommands()
 {
     static const CRPCCommand commands[]{
@@ -1128,6 +1437,12 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &gettransaction},
         {"wallet", &getunconfirmedbalance},
         {"wallet", &getbalances},
+        {"wallet", &getnewpqaddress},
+        {"wallet", &getquantummigrationstatus},
+        {"wallet", &migratetopq},
+        {"wallet", &buildrescueplan},
+        {"wallet", &postrescuecommitment},
+        {"wallet", &broadcastrescuereveal},
         {"wallet", &getwalletinfo},
         {"wallet", &importaddress},
         {"wallet", &importdescriptors},

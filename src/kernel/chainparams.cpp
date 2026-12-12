@@ -90,8 +90,11 @@ public:
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_NONE);
         consensus.script_flag_exceptions.emplace( // Taproot exception
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS);
-        consensus.BIP34Height = 227931;
-        consensus.BIP34Hash = uint256{"000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8"};
+        // BIP34Height is bound to nPQWitnessActivationHeight below (WO-010 / MQ-53):
+        // 709 historical mainnet blocks in 940,187..946,528 lack a BIP34 coinbase height
+        // push (see doc/bip30-bip34-scan-2026-12.md).
+        consensus.BIP34Height = std::numeric_limits<int>::max();
+        consensus.BIP34Hash = uint256{};
         consensus.BIP65Height = 388381; // 000000000000000004c2b624ed5d7756c508d90fd0da2c7c679febfa6c4735f0
         consensus.BIP66Height = 363725; // 00000000000000000379eaa19dce8c9b722d46ae6a57c2f1a988119488b50931
         consensus.CSVHeight = 419328; // 000000000000000004a1b34462cb8aeebd5799177f7a29cf28f2d1961716b5b5
@@ -121,6 +124,14 @@ public:
 
         consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000000002f03094770f3d455"};  //block 3100000
         consensus.defaultAssumeValid = uint256{"633d6ddcddb33dfd8392a3650e04c2c3e353be575fe923615476ad603055e147"}; //block 3100000
+
+        consensus.nABWLActivationHeight = 0; // Not activated on mainnet yet (Stage 2 hard fork)
+        consensus.nPQWitnessActivationHeight = 3642000; // Stage 1 soft fork (~2027-01-11 00:37 UTC, WO-027)
+        consensus.nRescueHeight = consensus.nPQWitnessActivationHeight; // H_r ships with H_pq (D-07)
+        consensus.nBreakGlassHeight = 0; // ALWAYS 0 in normal releases (D-07 / MQ-38)
+        if (consensus.nPQWitnessActivationHeight > 0) {
+            consensus.BIP34Height = consensus.nPQWitnessActivationHeight;
+        }
 
         consensus.nAuxpowChainId = 0x029c;
         consensus.nAuxpowStartHeight = 3145555;
@@ -245,8 +256,8 @@ public:
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_NONE);
         consensus.script_flag_exceptions.emplace( // Taproot exception
             uint256{"0000000000000000000000000000000000000000000000000000000000000000"}, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS);
-        consensus.BIP34Height = 21111;
-        consensus.BIP34Hash = uint256{"0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8"};
+        consensus.BIP34Height = 1; // Active alongside nPQWitnessActivationHeight on testnet (WO-010 / MQ-53)
+        consensus.BIP34Hash = uint256{};
         consensus.BIP65Height = 581885; // 00000000007f6655f22f98e72ed80d8b06dc761d5da09df0fa1dc4be4f861eb6
         consensus.BIP66Height = 330776; // 000000002104c8c45e99a8853285a3b592602a3ccde2b832481da85e9e4ba182
         consensus.CSVHeight = std::numeric_limits<uint32_t>::max();
@@ -276,6 +287,11 @@ public:
 
         consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000000000000000000000000"};
         consensus.defaultAssumeValid = uint256{"0000000000000000000000000000000000000000000000000000000000000000"};
+
+        consensus.nABWLActivationHeight = 1; // Active from genesis on testnet/marsqnet
+        consensus.nPQWitnessActivationHeight = 1; // Active from genesis on testnet/marsqnet
+        consensus.nRescueHeight = 1; // Pre-emptive rescue commitment indexing active on testnet
+        consensus.nBreakGlassHeight = 0; // ALWAYS 0 in normal releases
 
         consensus.nAuxpowChainId = 0x029d;
         consensus.nAuxpowStartHeight = std::numeric_limits<int>::max();
@@ -441,23 +457,14 @@ public:
 
         if (!options.challenge) {
             bin = ParseHex("512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae");
-            vSeeds.emplace_back("seed.signet.bitcoin.sprovoost.nl.");
-            vSeeds.emplace_back("seed.signet.achownodes.xyz."); // Ava Chow, only supports x1, x5, x9, x49, x809, x849, xd, x400, x404, x408, x448, xc08, xc48, x40c
-
-            // Hardcoded nodes can be removed once there are more DNS seeds
-            vSeeds.emplace_back("178.128.221.177");
-            vSeeds.emplace_back("v7ajjeirttkbnt32wpy3c6w3emwnfr3fkla7hpxcfokr3ysd3kqtzmqd.onion:38333");
-
-            //marscoin will more than likely not use signet
-            //consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000000000000025dbd66e58f"};
-            //consensus.defaultAssumeValid = uint256{"0000014aad1d58dddcb964dd749b073374c6306e716b22f573a2efe68d414539"}; // 208800
-            m_assumed_blockchain_size = 0;  // tbd
-            m_assumed_chain_state_size = 0; // tbd
+            consensus.nMinimumChainWork = uint256{};
+            consensus.defaultAssumeValid = uint256{};
+            m_assumed_blockchain_size = 0;
+            m_assumed_chain_state_size = 0;
             chainTxData = ChainTxData{
-                // Data from RPC: getchaintxstats 4096 0000014aad1d58dddcb964dd749b073374c6306e716b22f573a2efe68d414539
-                .nTime    = 1723655233,
-                .tx_count = 5507045,
-                .dTxRate  = 0.06271073277261494,
+                0,
+                0,
+                0,
             };
         } else {
             bin = *options.challenge;
@@ -489,14 +496,24 @@ public:
         consensus.SegwitHeight = 1;
         consensus.nPowTargetTimespan = 3.5 * 24 * 60 * 60;
         consensus.nPowTargetSpacing = 2.5 * 60;
+        consensus.nASERTAnchor = 1;
         consensus.nASERTHalfLife = 2 * 60 * 60;
+        consensus.nASERTSpacing = consensus.nPowTargetSpacing;
+        consensus.fPowAlwaysAsert = true;
         consensus.fPowAllowMinDifficultyBlocks = false;
         consensus.enforce_BIP94 = false;
         consensus.fPowNoRetargeting = false;
         consensus.nRuleChangeActivationThreshold = 1815; // 90% of 2016
         consensus.nMinerConfirmationWindow = 2016; // nPowTargetTimespan / nPowTargetSpacing
         consensus.MinBIP9WarningHeight = 0;
-        consensus.powLimit = uint256{"00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+        // Signet blocks are authorized by the BIP325 signature challenge; use a light
+        // Scrypt anti-spam powLimit (0x1f0fffff, ~4,096 expected hashes) so CPU grinding
+        // matches Bitcoin Signet latency.
+        consensus.powLimit = uint256{"000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+        consensus.nABWLActivationHeight = 1;
+        consensus.nPQWitnessActivationHeight = 1;
+        consensus.nRescueHeight = 1;
+        consensus.nBreakGlassHeight = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -522,22 +539,23 @@ public:
         nDefaultPort = 38333;
         nPruneAfterHeight = 1000;
 
-        genesis = CreateGenesisBlock(1598918400, 52613770, 0x1e0377ae, 1, 50 * COIN);
+        const CScript genesis_output_script = CScript() << ParseHex("0x") << OP_CHECKSIG;
+        genesis = CreateGenesisBlock("marscoin signet 2026-12-05: BIP325 Scrypt post-quantum test network",
+                                     genesis_output_script, 1796428800, 6794, 0x1f0fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        //marscoin will more than likely not use signet
-        //assert(consensus.hashGenesisBlock == uint256{"00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"});
-        //assert(genesis.hashMerkleRoot == uint256{"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"});
+        assert(genesis.nBits == UintToArith256(consensus.powLimit).GetCompact());
+        assert(consensus.hashGenesisBlock == uint256{"6a8d384fc91c0197d710b9400f9d4e48897b9e381a1ba0d69e580f32e433a7cc"});
+        assert(genesis.hashMerkleRoot == uint256{"0bd0ae8bca8f5fb04f8cb47f5015f51c0bae7fb95101dffd09522fbd04d9914f"});
 
         vFixedSeeds.clear();
 
-        m_assumeutxo_data = {
+        checkpointData = {
             {
-                .height = 160'000,
-                .hash_serialized = AssumeutxoHash{uint256{"fe0a44309b74d6b5883d246cb419c6221bcccf0b308c9b59b7d70783dbdf928a"}},
-                .m_chain_tx_count = 2289496,
-                .blockhash = consteval_ctor(uint256{"0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c"}),
+                {0, consensus.hashGenesisBlock},
             }
         };
+
+        m_assumeutxo_data = {};
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,111);
         base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,196);
@@ -572,7 +590,7 @@ public:
         consensus.CSVHeight = 1;    // Always active unless overridden
         consensus.SegwitHeight = 0; // Always active unless overridden
         consensus.MinBIP9WarningHeight = 0;
-        consensus.powLimit = uint256{"00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+        consensus.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
         consensus.nPowTargetTimespan = 3.5 * 24 * 60 * 60;
         consensus.nPowTargetSpacing = 2.5 * 60;
         consensus.nASERTHalfLife = 2 * 60 * 60;
@@ -594,6 +612,15 @@ public:
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
+
+        consensus.nABWLActivationHeight = opts.abwl_activation_height.value_or(1); // Active from genesis on regtest unless overridden
+        consensus.nPQWitnessActivationHeight = opts.pqwitness_activation_height.value_or(1); // Active from genesis on regtest unless overridden
+        consensus.nRescueHeight = opts.rescue_activation_height.value_or(1); // Active from height 1 on regtest unless overridden
+        consensus.nBreakGlassHeight = opts.breakglass_activation_height.value_or(0); // Armed but inactive unless overridden
+        consensus.nRescueRevealDelay = opts.rescue_reveal_delay.value_or(10);
+        consensus.nRescueCommitLifetime = opts.rescue_commit_lifetime.value_or(100);
+        consensus.nRescueKeyGracePeriod = opts.rescue_key_grace_period.value_or(20);
+        consensus.nRescueBreakGlassLead = opts.rescue_breakglass_lead.value_or(20);
 
         consensus.nAuxpowStartHeight = 0;
         consensus.nAuxpowChainId = 0x0001;
@@ -635,9 +662,9 @@ public:
             consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
         }
 
-        genesis = CreateGenesisBlock(1388590627, 638933, 0x1e0ffff0, 1, 50 * COIN);
+        genesis = CreateGenesisBlock(1388590627, 2, 0x207fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256{"06e005f86644f15d2e4c62b59a038c798a3b0816ba58dcc8c91e02ce5a685299"});
+        assert(consensus.hashGenesisBlock == uint256{"6b876256fe9e596a3a5f99ded7f20b4feae145477600e337482e0396f6a5ab76"});
         assert(genesis.hashMerkleRoot == uint256{"b9594f964ad5d42bd99edbfaaeeec900cd0f7563a14d90982cf6675df98d7863"});
 
         vFixedSeeds.clear(); //!< Regtest mode doesn't have any fixed seeds.
@@ -649,7 +676,7 @@ public:
 
         checkpointData = {
             {
-                {0, uint256{"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"}},
+                {0, consensus.hashGenesisBlock},
             }
         };
 
@@ -672,7 +699,7 @@ public:
                 .height = 299,
                 .hash_serialized = AssumeutxoHash{uint256{"a4bf3407ccb2cc0145c49ebba8fa91199f8a3903daf0883875941497d2493c27"}},
                 .m_chain_tx_count = 334,
-                .blockhash = consteval_ctor(uint256{"3bb7ce5eba0be48939b7a521ac1ba9316afee2c7bada3a0cca24188e6d7d96c0"}),
+                .blockhash = consteval_ctor(uint256{"cbcc14a936bba6ae1d346d4054bf95af7d5231c944b6292c36d02ef59a8d1085"}),
             },
         };
 
@@ -689,6 +716,127 @@ public:
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
 
         bech32_hrp = "bcrt";
+    }
+};
+
+/**
+ * Marsqnet: the public post-quantum test network. RandomX proof of work with
+ * ASERT difficulty from the first block, and ABWL and witness v2 (P2WPQH)
+ * active from height 1.
+ */
+class CMarsqnetParams : public CChainParams
+{
+public:
+    explicit CMarsqnetParams(const MarsqnetOptions& opts)
+    {
+        m_chain_type = ChainType::MARSQNET;
+        consensus.signet_blocks = false;
+        consensus.signet_challenge.clear();
+        consensus.nSubsidyHalvingInterval = 395699; // Same schedule as mainnet
+        consensus.BIP34Height = 1;
+        consensus.BIP34Hash = uint256();
+        consensus.BIP65Height = 1;
+        consensus.BIP66Height = 1;
+        consensus.CSVHeight = 1;
+        consensus.SegwitHeight = 0;
+        consensus.MinBIP9WarningHeight = 0;
+        // One CPU hashing RandomX in light mode (about 36 H/s measured) finds a
+        // block at this limit in seconds; ASERT raises difficulty as miners join.
+        consensus.powLimit = uint256{"00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+        consensus.nPowTargetTimespan = 3.5 * 24 * 60 * 60;
+        consensus.nPowTargetSpacing = 123;
+        // ASERT at every height, anchored at the first mined block so the
+        // genesis timestamp doesn't skew the schedule.
+        consensus.fPowAlwaysAsert = true;
+        consensus.nASERTAnchor = 1;
+        consensus.nASERTHalfLife = 2 * 60 * 60;
+        consensus.nASERTSpacing = 123;
+        consensus.fPowAllowMinDifficultyBlocks = false;
+        consensus.nMinDifficultySince = 0;
+        consensus.enforce_BIP94 = false;
+        consensus.fPowNoRetargeting = false;
+        consensus.fPowUseRandomX = true;
+        // RandomX key binding (MQ-16): keys from the chain, no merged mining.
+        // Height 1600 leaves time to upgrade every v2 node first; the first
+        // key change after it comes at height 2113.
+        consensus.nRandomXKeyBindingHeight = 1600;
+        consensus.nRandomXSeedEpoch = 2048;
+        consensus.nRandomXSeedLag = 64;
+        if (opts.randomx_key_binding_height) consensus.nRandomXKeyBindingHeight = *opts.randomx_key_binding_height;
+        if (opts.randomx_seed_epoch) consensus.nRandomXSeedEpoch = *opts.randomx_seed_epoch;
+        if (opts.randomx_seed_lag) consensus.nRandomXSeedLag = *opts.randomx_seed_lag;
+        consensus.nRuleChangeActivationThreshold = 1512; // 75% for testchains
+        consensus.nMinerConfirmationWindow = 2016;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
+        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].bit = 2;
+        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0;
+
+        consensus.nMinimumChainWork = uint256{};
+        consensus.defaultAssumeValid = uint256{};
+
+        consensus.nABWLActivationHeight = 1; // ABWL active from height 1
+        consensus.nPQWitnessActivationHeight = 1; // P2WPQH (witness v2) enforced from height 1
+        consensus.nRescueHeight = 1; // Emergency rescue commitment indexing active from height 1
+        consensus.nBreakGlassHeight = opts.breakglass_activation_height.value_or(0); // 0 unless staging dry run
+
+        consensus.nAuxpowStartHeight = 0;
+        consensus.nAuxpowChainId = 0x4D51;
+        consensus.fStrictChainId = true;
+        consensus.nLegacyBlocksBefore = 0;
+
+        // "MQ2": marsqnet v2 has its own message start and port, so it never
+        // connects to nodes of the first marsqnet (4d71a7fa, port 29338).
+        pchMessageStart[0] = 0x4d;
+        pchMessageStart[1] = 0x51;
+        pchMessageStart[2] = 0x32;
+        pchMessageStart[3] = 0xfa;
+        nDefaultPort = 29348;
+        nPruneAfterHeight = 1000;
+        m_assumed_blockchain_size = 1;
+        m_assumed_chain_state_size = 1;
+
+        const CScript genesis_output_script = CScript() << ParseHex("0x") << OP_CHECKSIG;
+        genesis = CreateGenesisBlock("marsqnet v2 2026-10-09: hash-based signatures, RandomX proof of work",
+                                     genesis_output_script, 1791504000, 185, 0x2000ffff, 1, 50 * COIN);
+        consensus.hashGenesisBlock = genesis.GetHash();
+        assert(genesis.nBits == UintToArith256(consensus.powLimit).GetCompact());
+        assert(consensus.hashGenesisBlock == uint256{"61174bcc4b3b9face187ef053b97aad26a07ab227a6647cc6ef38f21d0249a08"});
+        assert(genesis.hashMerkleRoot == uint256{"c0c1cb3af2c652eaf8a284ad95f4de32d0cd1e1444fe8afb70d49b3194d653ab"});
+
+        vFixedSeeds.clear();
+        vSeeds.clear();
+
+        fDefaultConsistencyChecks = false;
+        m_is_mockable_chain = false;
+
+        checkpointData = {
+            {
+                {0, consensus.hashGenesisBlock},
+            }
+        };
+
+        m_assumeutxo_data = {};
+
+        chainTxData = ChainTxData{
+            0,
+            0,
+            0
+        };
+
+        base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,111);
+        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,196);
+        base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1,239);
+        base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
+        base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
+
+        bech32_hrp = "mqt";
     }
 };
 
@@ -717,6 +865,16 @@ std::unique_ptr<const CChainParams> CChainParams::TestNet4()
     return std::make_unique<const CTestNet4Params>();
 }
 
+std::unique_ptr<const CChainParams> CChainParams::Marsqnet()
+{
+    return Marsqnet(MarsqnetOptions{});
+}
+
+std::unique_ptr<const CChainParams> CChainParams::Marsqnet(const MarsqnetOptions& options)
+{
+    return std::make_unique<const CMarsqnetParams>(options);
+}
+
 std::vector<int> CChainParams::GetAvailableSnapshotHeights() const
 {
     std::vector<int> heights;
@@ -735,6 +893,7 @@ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& message)
     const auto testnet4_msg = CChainParams::TestNet4()->MessageStart();
     const auto regtest_msg = CChainParams::RegTest({})->MessageStart();
     const auto signet_msg = CChainParams::SigNet({})->MessageStart();
+    const auto marsqnet_msg = CChainParams::Marsqnet()->MessageStart();
 
     if (std::equal(message.begin(), message.end(), mainnet_msg.data())) {
         return ChainType::MAIN;
@@ -746,6 +905,8 @@ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& message)
         return ChainType::REGTEST;
     } else if (std::equal(message.begin(), message.end(), signet_msg.data())) {
         return ChainType::SIGNET;
+    } else if (std::equal(message.begin(), message.end(), marsqnet_msg.data())) {
+        return ChainType::MARSQNET;
     }
     return std::nullopt;
 }

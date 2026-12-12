@@ -3,14 +3,215 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <config/bitcoin-config.h> // IWYU pragma: keep
+
 #include <pow.h>
 
 #include <arith_uint256.h>
 #include <bignum.h>
 #include <chain.h>
+#include <cassert>
 #include <logging.h>
+#include <primitives/pureheader.h>
 #include <primitives/block.h>
+#include <streams.h>
 #include <uint256.h>
+
+#ifdef ENABLE_RANDOMX_VENDOR
+#include <randomx_wrapper.h>
+
+#include <mutex>
+#endif
+
+namespace {
+
+#ifdef ENABLE_RANDOMX_VENDOR
+struct RandomXCacheSlot {
+    randomx::CacheHandle handle;
+    uint256 key;
+    uint64_t last_used{0};
+    bool has_cache{false};
+};
+
+template <size_t NSlots>
+struct RandomXCachePool {
+    std::array<RandomXCacheSlot, NSlots> slots;
+    uint64_t clock{0};
+    std::mutex mutex;
+};
+
+// Validation keeps a 2-slot LRU cache (current + previous epoch per
+// doc/quantum-randomx-key-binding-v1.md) to prevent single-slot cache thrashing
+// across epoch transitions and historical header checks. Local mining keeps its
+// own separate cache and mutex so mining never starves validation.
+RandomXCachePool<2> g_randomx_cache;
+RandomXCachePool<1> g_randomx_mining_cache;
+
+template <size_t NSlots>
+std::optional<uint256> HashWithRandomXPool(RandomXCachePool<NSlots>& pool, const uint256& key, Span<const unsigned char> input)
+{
+    std::array<unsigned char, 32> hash_out{};
+    std::string error;
+    std::lock_guard<std::mutex> lock(pool.mutex);
+
+    size_t target = 0;
+    bool hit = false;
+    for (size_t i = 0; i < NSlots; ++i) {
+        if (pool.slots[i].has_cache && pool.slots[i].key == key) {
+            target = i;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        // Choose first empty slot, or least-recently-used slot.
+        for (size_t i = 0; i < NSlots; ++i) {
+            if (!pool.slots[i].has_cache) {
+                target = i;
+                break;
+            }
+            if (pool.slots[i].last_used < pool.slots[target].last_used) {
+                target = i;
+            }
+        }
+        auto& slot = pool.slots[target];
+        if (!randomx::InitCache(slot.handle, Span<const unsigned char>(key.begin(), key.size()), error)) {
+            LogError("%s: randomx cache init failed: %s\n", __func__, error);
+            slot.has_cache = false;
+            return std::nullopt;
+        }
+        slot.key = key;
+        slot.has_cache = true;
+    }
+
+    auto& slot = pool.slots[target];
+    slot.last_used = ++pool.clock;
+    if (!randomx::HashOnce(slot.handle, input, hash_out, error)) {
+        LogError("%s: randomx hash failed: %s\n", __func__, error);
+        return std::nullopt;
+    }
+    return uint256{Span<const unsigned char>(hash_out.data(), hash_out.size())};
+}
+#endif
+
+struct Binary53 {
+    uint64_t mantissa{0}; // Normalized: 2^52 <= mantissa < 2^53
+    int exp{0};           // Exact value is mantissa * 2^exp
+};
+
+//! Round exact positive rational (num / den) * 2^extra_pow2 to IEEE-754 binary64
+//! (53-bit significand, round-to-nearest ties-to-even) using pure unsigned integer
+//! arithmetic (no float/double/long double; zero platform or compiler variance).
+Binary53 RoundRatioToBinary53(const arith_uint256& num, const arith_uint256& den, int extra_pow2 = 0)
+{
+    assert(num > 0 && den > 0);
+    int e = static_cast<int>(num.bits()) - static_cast<int>(den.bits());
+    if (e >= 0) {
+        if (num < (den << e)) --e;
+    } else {
+        if ((num << (-e)) < den) --e;
+    }
+
+    int shift = e - 52;
+    arith_uint256 dividend;
+    arith_uint256 divisor;
+    if (shift >= 0) {
+        dividend = num;
+        divisor = den << shift;
+    } else {
+        dividend = num << (-shift);
+        divisor = den;
+    }
+
+    arith_uint256 q = dividend;
+    q /= divisor;
+    const arith_uint256 r = dividend - (q * divisor);
+    const arith_uint256 twice_r = r << 1;
+    if (twice_r > divisor || (twice_r == divisor && (q.GetLow64() & 1U) != 0U)) {
+        ++q;
+        if (q.GetLow64() == (uint64_t{1} << 53)) {
+            q >>= 1;
+            ++shift;
+        }
+    }
+    return Binary53{q.GetLow64(), shift + extra_pow2};
+}
+
+//! Pure-integer replacement for DarkGravityWave2's historical floating-point
+//! timespan calculation (WO-011 / MQ-52). Eliminates the 9-block cross-platform
+//! divergence between 64-bit long double (arm64 macOS / Windows x64) and 80-bit/128-bit
+//! long double (Linux); verified bit-identical across all 5,999 historical mainnet
+//! blocks 120000..125998 (below checkpoint 150000; synthetic edge inputs outside
+//! historical mainnet may differ from legacy x87 rounding by 1 ULP, L3).
+int64_t ComputeDGW2ActualTimespan(int64_t count_blocks, int64_t target_spacing,
+                                  int64_t block_time_avg, int64_t block_time_sum2,
+                                  int64_t block_time_count2)
+{
+    assert(count_blocks > 0 && count_blocks <= 140);
+    assert(target_spacing == 123);
+    assert(block_time_count2 > 0 && block_time_count2 <= 140);
+
+    const int64_t target_timespan = count_blocks * target_spacing;
+    const int64_t min_timespan = target_timespan / 3; // Exact: 123 == 3 * 41
+    const int64_t max_timespan = target_timespan * 3;
+
+    // Exact IEEE-754 binary64 values of literals 0.7 and 0.3 scaled by 2^54:
+    //   double(0.7) = 3152519739159347 / 2^52 = 12610078956637388 / 2^54
+    //   double(0.3) = 5404319552844595 / 2^54
+    constexpr uint64_t C07_SCALED{12610078956637388ULL};
+    constexpr uint64_t C03_SCALED{5404319552844595ULL};
+
+    auto abs_u64 = [](int64_t v) -> uint64_t {
+        return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+    };
+
+    arith_uint256 pos{0}, neg{0};
+    const arith_uint256 term1 = arith_uint256{C07_SCALED} * arith_uint256{abs_u64(block_time_avg)} *
+                                arith_uint256{static_cast<uint64_t>(block_time_count2)};
+    if (block_time_avg >= 0) pos += term1; else neg += term1;
+    const arith_uint256 term2 = arith_uint256{C03_SCALED} * arith_uint256{abs_u64(block_time_sum2)};
+    if (block_time_sum2 >= 0) pos += term2; else neg += term2;
+
+    if (pos <= neg) {
+        return min_timespan;
+    }
+    const arith_uint256 num_sa = pos - neg;
+    const arith_uint256 den_sa = arith_uint256{static_cast<uint64_t>(block_time_count2)} << 54;
+
+    // Early bounds guarantee all subsequent intermediate values fit well within 128 bits.
+    if (num_sa <= den_sa) {
+        return min_timespan;
+    }
+    if (num_sa >= den_sa * arith_uint256{370}) {
+        return max_timespan;
+    }
+
+    const Binary53 smart_avg = RoundRatioToBinary53(num_sa, den_sa);
+    const Binary53 shift = RoundRatioToBinary53(
+        arith_uint256{static_cast<uint64_t>(target_spacing)},
+        arith_uint256{smart_avg.mantissa},
+        -smart_avg.exp);
+    const Binary53 f_actual = RoundRatioToBinary53(
+        arith_uint256{static_cast<uint64_t>(target_timespan)},
+        arith_uint256{shift.mantissa},
+        -shift.exp);
+
+    int64_t actual_timespan{0};
+    if (f_actual.exp >= 0) {
+        if (f_actual.exp >= 10) {
+            return max_timespan;
+        }
+        actual_timespan = static_cast<int64_t>(f_actual.mantissa << f_actual.exp);
+    } else if (f_actual.exp > -64) {
+        actual_timespan = static_cast<int64_t>(f_actual.mantissa >> (-f_actual.exp));
+    }
+
+    if (actual_timespan < min_timespan) return min_timespan;
+    if (actual_timespan > max_timespan) return max_timespan;
+    return actual_timespan;
+}
+
+} // namespace
 
 unsigned int DarkGravityWave2(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params) {
     /* current difficulty formula, darkcoin - DarkGravity v2, written by Evan Duffield - evan@darkcoin.io */
@@ -69,19 +270,9 @@ unsigned int DarkGravityWave2(const CBlockIndex* pindexLast, const CBlockHeader 
 
     CBigNum bnNew(PastDifficultyAverage);
     if (nBlockTimeCount != 0 && nBlockTimeCount2 != 0) {
-            double SmartAverage = ((((long double)nBlockTimeAverage)*0.7)+(((long double)nBlockTimeSum2 / (long double)nBlockTimeCount2)*0.3));
-            if(SmartAverage < 1) SmartAverage = 1;
-            double Shift = nTargetSpacing/SmartAverage;
-            double fActualTimespan = ((long double)CountBlocks*(double)nTargetSpacing)/Shift;
-            double fTargetTimespan = ((long double)CountBlocks*(double)nTargetSpacing);
-
-            if (fActualTimespan < fTargetTimespan/3)
-                fActualTimespan = fTargetTimespan/3;
-            if (fActualTimespan > fTargetTimespan*3)
-                fActualTimespan = fTargetTimespan*3;
-
-            int64_t nActualTimespan = fActualTimespan;
-            int64_t nTargetTimespan = fTargetTimespan;
+            const int64_t nTargetTimespan = CountBlocks * nTargetSpacing;
+            const int64_t nActualTimespan = ComputeDGW2ActualTimespan(
+                CountBlocks, nTargetSpacing, nBlockTimeAverage, nBlockTimeSum2, nBlockTimeCount2);
 
             // Retarget
             bnNew *= nActualTimespan;
@@ -306,6 +497,10 @@ unsigned int GetNextWorkRequired_V1(const CBlockIndex* pindexLast, const CBlockH
 }
 
 unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params) {
+    // Chains without retargeting (regtest) keep the previous block's difficulty.
+    if (params.fPowNoRetargeting) return pindexLast->nBits;
+    if (params.fPowAlwaysAsert) return GravityAsert(pindexLast, pblock, params);
+
     int nHeight = pindexLast->nHeight+1;
     if (nHeight >= 120000 && nHeight < 125999) {
         return DarkGravityWave2(pindexLast, pblock, params);
@@ -380,6 +575,84 @@ bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&
 {
     //if constexpr (G_FUZZING) return (hash.data()[31] & 0x80) == 0;
     return CheckProofOfWorkImpl(hash, nBits, params);
+}
+
+bool IsProofOfWorkSupported(const Consensus::Params& params)
+{
+#ifdef ENABLE_RANDOMX_VENDOR
+    return true;
+#else
+    return !params.fPowUseRandomX;
+#endif
+}
+
+std::optional<uint256> GetRandomXHash(const CPureBlockHeader& header, const uint256& key, PowHashCache cache)
+{
+#ifndef ENABLE_RANDOMX_VENDOR
+    return std::nullopt;
+#else
+    DataStream input_stream;
+    input_stream << header;
+
+    if (cache == PowHashCache::MINING) {
+        return HashWithRandomXPool(g_randomx_mining_cache, key, MakeUCharSpan(input_stream));
+    }
+    return HashWithRandomXPool(g_randomx_cache, key, MakeUCharSpan(input_stream));
+#endif
+}
+
+std::optional<uint256> GetProofOfWorkHash(const CPureBlockHeader& header, const Consensus::Params& params, PowHashCache cache)
+{
+    if (!params.fPowUseRandomX) {
+        return header.GetPoWHash();
+    }
+    // Before RandomX key binding, the key is the hashed header's own
+    // hashPrevBlock (for an auxpow block, the parent header's).
+    return GetRandomXHash(header, header.hashPrevBlock, cache);
+}
+
+int RandomXSeedHeight(int height, const Consensus::Params& params)
+{
+    const int epoch{params.nRandomXSeedEpoch};
+    const int lag{params.nRandomXSeedLag};
+    if (height <= epoch + lag) return 0;
+    return (height - lag - 1) & ~(epoch - 1);
+}
+
+uint256 GetRandomXSeedKey(const CBlockIndex& prev, const Consensus::Params& params)
+{
+    const CBlockIndex* seed{prev.GetAncestor(RandomXSeedHeight(prev.nHeight + 1, params))};
+    assert(seed);
+    return seed->GetBlockHash();
+}
+
+bool IsValidCompactTarget(unsigned int nBits, const Consensus::Params& params)
+{
+    bool fNegative;
+    bool fOverflow;
+    arith_uint256 bnTarget;
+    bnTarget.SetCompact(nBits, &fNegative, &fOverflow);
+    return !(fNegative || bnTarget == 0 || fOverflow || bnTarget > UintToArith256(params.powLimit));
+}
+
+bool CheckProofOfWorkWithKey(const CPureBlockHeader& header, unsigned int nBits, const uint256& key, const Consensus::Params& params, PowHashCache cache)
+{
+    // Validate nBits target range BEFORE invoking expensive RandomX cache init/hashing (P2-1).
+    if (!IsValidCompactTarget(nBits, params)) return false;
+    // A header whose proof-of-work hash cannot be computed is invalid.
+    const std::optional<uint256> pow_hash{GetRandomXHash(header, key, cache)};
+    if (!pow_hash) return false;
+    return CheckProofOfWork(*pow_hash, nBits, params);
+}
+
+bool CheckProofOfWork(const CPureBlockHeader& header, unsigned int nBits, const Consensus::Params& params, PowHashCache cache)
+{
+    // Validate nBits target range BEFORE invoking expensive RandomX cache init/hashing (P2-1).
+    if (!IsValidCompactTarget(nBits, params)) return false;
+    // A header whose proof-of-work hash cannot be computed is invalid.
+    const std::optional<uint256> pow_hash{GetProofOfWorkHash(header, params, cache)};
+    if (!pow_hash) return false;
+    return CheckProofOfWork(*pow_hash, nBits, params);
 }
 
 bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Params& params)

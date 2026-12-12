@@ -56,6 +56,7 @@ AH_BOTTOM([#endif //BITCOIN_CONFIG_H])
 
 dnl Automake init set-up and checks
 AM_INIT_AUTOMAKE([1.13 no-define subdir-objects foreign])
+AM_PROG_AS
 
 AM_MAINTAINER_MODE([enable])
 
@@ -605,11 +606,34 @@ AC_ARG_ENABLE([experimental-util-chainstate],
   [build_marscoin_chainstate=$enableval],
   [build_marscoin_chainstate=no])
 
+AC_ARG_ENABLE([randomx-vendor],
+  [AS_HELP_STRING([--enable-randomx-vendor],
+  [compile non-activating RandomX vendor scaffold checks (default=no)])],
+  [enable_randomx_vendor=$enableval],
+  [enable_randomx_vendor=no])
+
+dnl SLH-DSA (P2WPQH signatures) is always built from src/crypto/slhdsa.
+dnl The former liboqs vendor option is accepted and ignored so existing build
+dnl scripts keep working.
 AC_ARG_ENABLE([pq-oqs-vendor],
   [AS_HELP_STRING([--enable-pq-oqs-vendor],
-  [enable vendored liboqs backend for SLH-DSA/SPHINCS integration (default=no)])],
-  [enable_pq_oqs_vendor=$enableval],
-  [enable_pq_oqs_vendor=no])
+  [obsolete and ignored; SLH-DSA is always built])],
+  [AC_MSG_WARN([--enable-pq-oqs-vendor is obsolete and ignored: SLH-DSA is always built])],
+  [])
+case $host_cpu in
+  x86_64*|amd64*)
+    randomx_arch_x86_64=yes
+    randomx_arch_aarch64=no
+    ;;
+  aarch64*|arm64*)
+    randomx_arch_x86_64=no
+    randomx_arch_aarch64=yes
+    ;;
+  *)
+    randomx_arch_x86_64=no
+    randomx_arch_aarch64=no
+    ;;
+esac
 
 AC_ARG_WITH([experimental-kernel-lib],
   [AS_HELP_STRING([--with-experimental-kernel-lib],
@@ -1617,7 +1641,9 @@ AM_CONDITIONAL([ENABLE_AVX2], [test "$enable_avx2" = "yes"])
 AM_CONDITIONAL([ENABLE_X86_SHANI], [test "$enable_x86_shani" = "yes"])
 AM_CONDITIONAL([ENABLE_ARM_CRC], [test "$enable_arm_crc" = "yes"])
 AM_CONDITIONAL([ENABLE_ARM_SHANI], [test "$enable_arm_shani" = "yes"])
-AM_CONDITIONAL([ENABLE_PQ_OQS_VENDOR], [test "$enable_pq_oqs_vendor" = "yes"])
+AM_CONDITIONAL([ENABLE_RANDOMX_VENDOR], [test "$enable_randomx_vendor" = "yes"])
+AM_CONDITIONAL([RANDOMX_ARCH_X86_64], [test "$randomx_arch_x86_64" = "yes"])
+AM_CONDITIONAL([RANDOMX_ARCH_AARCH64], [test "$randomx_arch_aarch64" = "yes"])
 AM_CONDITIONAL([WORDS_BIGENDIAN], [test "$ac_cv_c_bigendian" = "yes"])
 AM_CONDITIONAL([USE_NATPMP], [test "$use_natpmp" = "yes"])
 AM_CONDITIONAL([USE_UPNP], [test "$use_upnp" = "yes"])
@@ -1630,8 +1656,8 @@ AC_DEFINE([CLIENT_VERSION_MINOR], [_CLIENT_VERSION_MINOR], [Minor version])
 AC_DEFINE([CLIENT_VERSION_BUILD], [_CLIENT_VERSION_BUILD], [Version Build])
 AC_DEFINE([CLIENT_VERSION_IS_RELEASE], [_CLIENT_VERSION_IS_RELEASE], [Version is release])
 AC_DEFINE([COPYRIGHT_YEAR], [_COPYRIGHT_YEAR], [Copyright year])
-if test "$enable_pq_oqs_vendor" = "yes"; then
-  AC_DEFINE([ENABLE_PQ_OQS_VENDOR], [1], [Define to 1 to enable the vendored OQS backend])
+if test "$enable_randomx_vendor" = "yes"; then
+  AC_DEFINE([ENABLE_RANDOMX_VENDOR], [1], [Define to 1 to enable RandomX vendor scaffold checks])
 fi
 AC_DEFINE([COPYRIGHT_HOLDERS], ["_COPYRIGHT_HOLDERS"], [Copyright holder(s) before %s replacement])
 AC_DEFINE([COPYRIGHT_HOLDERS_SUBSTITUTION], ["_COPYRIGHT_HOLDERS_SUBSTITUTION"], [Replacement for %s in copyright holders string])
@@ -1719,6 +1745,7 @@ CPPFLAGS_TEMP="$CPPFLAGS"
 unset CPPFLAGS
 CPPFLAGS="$CPPFLAGS_TEMP"
 
+AC_SUBST(SANITIZER_CFLAGS)
 if test -n "$use_sanitizers"; then
   export SECP_CFLAGS="$SECP_CFLAGS $SANITIZER_CFLAGS"
 fi

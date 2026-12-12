@@ -144,3 +144,29 @@ separately. They can then all invoke `walletprocesspsbt "P"`, and end up with
 their individually-signed PSBT structures. They then all send those back to
 Carol (or anyone) who can combine them using `combinepsbt`. The last two steps
 (`finalizepsbt` and `sendrawtransaction`) remain unchanged.
+
+## Post-Quantum `MARSPQ` Proprietary Fields (`WO-018` / `D-11`)
+
+Marscoin extends BIP 174 PSBT input records with `PSBT_IN_PROPRIETARY` (`0xFC`)
+entries under the 6-byte ASCII identifier `"MARSPQ"` (`4d4152535051`) to support
+air-gapped offline signing, multi-party `combinepsbt`, and non-interactive
+`finalizepsbt` for native `P2WPQH` (witness v2, FIPS 205 SLH-DSA) inputs:
+
+| Subtype | Name | Key data (after `0xFC \|\| "MARSPQ" \|\| subtype`) | Value |
+|---:|---|---|---|
+| `0x01` | `MARSPQ_IN_PUBKEY` | `[param_set_id (1B)][pubkey]` | Optional HD origin (`4B fingerprint \|\| n × uint32_le` hardened path) |
+| `0x02` | `MARSPQ_IN_PARTIAL_SIG` | `[param_set_id (1B)][pubkey]` | `[param_set_id (1B)][sig][optional sighash_type (1B)]` |
+| `0x03` | `MARSPQ_IN_MULTISIG_DESC` | *(empty)* | `[k (1B)][n (1B)][id_1][pk_1]...[id_n][pk_n]` (reserved for `P2WPQMS` witness v3) |
+
+### Requirements
+- **`PSBT_IN_WITNESS_UTXO` (or `non_witness_utxo`) must be present for every input**
+  in the transaction before signing or finalizing a `P2WPQH` input, because
+  `SignatureHashPQ` commits to all spent amounts and `scriptPubKey`s.
+- All valid BIP 341 sighash types (`DEFAULT`, `ALL`, `NONE`, `SINGLE`, and
+  `|ANYONECANPAY`) are supported. `SIGHASH_DEFAULT` (`0x00`) omits the trailing
+  sighash byte (7,856-byte SLH-DSA-SHA2-128s signature); explicit non-zero types
+  append 1 byte (7,857 bytes).
+- On finalization (`finalizepsbt`), `MARSPQ` subtypes `0x01` and `0x02` are
+  converted into `final_script_witness = [<sig_payload>, <param_set_id>, <pubkey>]`,
+  verified against `STANDARD_SCRIPT_VERIFY_FLAGS`, and cleared from `m_proprietary`.
+

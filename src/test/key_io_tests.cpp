@@ -146,4 +146,26 @@ BOOST_AUTO_TEST_CASE(key_io_invalid)
     }
 }
 
+BOOST_AUTO_TEST_CASE(key_io_taproot_hrp1pq_roundtrip)
+{
+    // A Taproot output whose first program character encodes to 'q' yields an
+    // address starting with "<hrp>1pq". An earlier post-quantum address scaffold
+    // rejected that prefix; such addresses must decode like any other Taproot address.
+    SelectParams(ChainType::MAIN);
+    const XOnlyPubKey xonly{ParseHex("049370a4b5f43412ea25f514e8ecdad05266115e4a7ecb1387231808f8b45963")}; // 45*G
+    const CTxDestination expected{WitnessV1Taproot{xonly}};
+    const std::string address{"mars1pqjfhpf947s6p9639752w3mx66pfxvy27fflvkyu8yvvq3795t93shlng6n"};
+    BOOST_CHECK_EQUAL(EncodeDestination(expected), address);
+
+    std::string error;
+    const CTxDestination decoded{DecodeDestination(address, error)};
+    BOOST_CHECK(error.empty());
+    BOOST_CHECK(IsValidDestination(decoded));
+    BOOST_CHECK(decoded == expected);
+
+    SelectParams(ChainType::REGTEST);
+    BOOST_CHECK(IsValidDestinationString("bcrt1pqjfhpf947s6p9639752w3mx66pfxvy27fflvkyu8yvvq3795t93sr98x0j"));
+    SelectParams(ChainType::MAIN);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

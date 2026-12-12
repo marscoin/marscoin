@@ -8,6 +8,7 @@
 #include <common/system.h>
 #include <consensus/amount.h>
 #include <consensus/validation.h>
+#include <crypto/pq_sphincs.h>
 #include <interfaces/chain.h>
 #include <node/types.h>
 #include <numeric>
@@ -82,8 +83,36 @@ static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::
     return {};
 }
 
+//! The maximum weight of a signed P2WPQH input, or nullopt for any other script.
+//! No descriptor is inferred for P2WPQH outputs, but their size is fixed.
+static std::optional<int64_t> MaxP2WPQHInputWeight(const CScript& script_pubkey)
+{
+    int witness_version;
+    std::vector<unsigned char> witness_program;
+    if (!script_pubkey.IsWitnessProgram(witness_version, witness_program) ||
+        witness_version != 2 || witness_program.size() != 32) {
+        return std::nullopt;
+    }
+    // Non-witness: 41 bytes (prevout 36 + sequence 4 + scriptSig length 1).
+    // Witness: item count, then <payload> <param id> <pubkey>, each with its
+    // length prefix. The payload is [param id][signature] plus an optional
+    // hash type byte, which is counted here so the estimate is a maximum.
+    const int64_t non_witness = 41;
+    const size_t payload = 1 + pq::sphincs::MaxSignatureSize() + 1;
+    const size_t pubkey = pq::sphincs::MaxPublicKeySize();
+    const int64_t witness = GetSizeOfCompactSize(3) +
+                            GetSizeOfCompactSize(payload) + payload +
+                            GetSizeOfCompactSize(1) + 1 +
+                            GetSizeOfCompactSize(pubkey) + pubkey;
+    return non_witness * WITNESS_SCALE_FACTOR + witness;
+}
+
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control)
 {
+    if (const auto weight{MaxP2WPQHInputWeight(txout.scriptPubKey)}) {
+        return static_cast<int>(GetVirtualTransactionSize(*weight, 0, 0));
+    }
+
     if (!provider) return -1;
 
     if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
@@ -123,6 +152,10 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
     // If weight was provided, use that.
     std::optional<int64_t> weight;
     if (coin_control && (weight = coin_control->GetInputWeight(txin.prevout))) {
+        return weight.value();
+    }
+
+    if ((weight = MaxP2WPQHInputWeight(txo.scriptPubKey))) {
         return weight.value();
     }
 
@@ -243,6 +276,8 @@ void CoinsResult::Add(OutputType type, const COutput& out)
 static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
 {
     switch (type) {
+        case TxoutType::WITNESS_V2_PQ:
+            return OutputType::BECH32_PQ;
         case TxoutType::WITNESS_V1_TAPROOT:
             return OutputType::BECH32M;
         case TxoutType::WITNESS_V0_KEYHASH:
@@ -1007,7 +1042,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         const std::vector<CRecipient>& vecSend,
         std::optional<unsigned int> change_pos,
         const CCoinControl& coin_control,
-        bool sign) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+        bool sign,
+        bool allow_pq_change_upgrade = true) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
 
@@ -1159,6 +1195,28 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         return util::Error{err.empty() ?_("Insufficient funds") : err};
     }
     const SelectionResult& result = *select_coins_res;
+
+    // WO-016 (MQ-24a) + WO-026 (P3-M2): Keep migrated funds post-quantum — if any selected input
+    // is P2WPQH and the caller did not explicitly pin a change type or address, rerun selection
+    // once with BECH32_PQ change (even on an APS retry where CreateTransaction temporarily
+    // injected destChange from the ungrouped attempt).
+    if (allow_pq_change_upgrade &&
+        change_type != OutputType::BECH32_PQ &&
+        wallet.IsPQActive() &&
+        wallet.GetScriptPubKeyMan(OutputType::BECH32_PQ, /*internal=*/true) != nullptr) {
+        const auto input_set = result.GetInputSet();
+        const bool spends_pq_input = std::any_of(input_set.cbegin(), input_set.cend(),
+            [](const std::shared_ptr<COutput>& coin) {
+                return MaxP2WPQHInputWeight(coin->txout.scriptPubKey).has_value();
+            });
+        if (spends_pq_input) {
+            CCoinControl pq_coin_control{coin_control};
+            pq_coin_control.destChange = CNoDestination{};
+            pq_coin_control.m_change_type = OutputType::BECH32_PQ;
+            return CreateTransactionInternal(wallet, vecSend, change_pos, pq_coin_control, sign, /*allow_pq_change_upgrade=*/false);
+        }
+    }
+
     TRACE5(coin_selection, selected_coins,
            wallet.GetName().c_str(),
            GetAlgorithmName(result.GetAlgo()).c_str(),
@@ -1377,7 +1435,26 @@ util::Result<CreatedTransactionResult> CreateTransaction(
 
     LOCK(wallet.cs_wallet);
 
-    auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign);
+    if (!wallet.IsPQActive()) {
+        const bool has_pq_recipient = std::any_of(vecSend.cbegin(), vecSend.cend(), [](const auto& recipient) {
+            return std::holds_alternative<WitnessV2PQ>(recipient.dest);
+        });
+        const bool has_pq_change = std::holds_alternative<WitnessV2PQ>(coin_control.destChange) ||
+                                   coin_control.m_change_type == OutputType::BECH32_PQ ||
+                                   wallet.m_default_change_type == OutputType::BECH32_PQ;
+        if (has_pq_recipient || has_pq_change) {
+            return util::Error{_("Cannot send to a post-quantum (witness v2) address: these outputs are not enforced by consensus on this chain yet, so anyone could spend them")};
+        }
+    }
+
+    // Keep PQ change forced when spending P2WPQH inputs unless the caller pinned a
+    // per-transaction change type or destination; a wallet-wide legacy -changetype
+    // flag must not silently downgrade PQ change back to ECDSA (L8).
+    const bool allow_pq_change_upgrade{
+        !coin_control.m_change_type.has_value() &&
+        std::holds_alternative<CNoDestination>(coin_control.destChange)};
+
+    auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign, allow_pq_change_upgrade);
     TRACE4(coin_selection, normal_create_tx_internal,
            wallet.GetName().c_str(),
            bool(res),
@@ -1396,7 +1473,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
             ExtractDestination(txr_ungrouped.tx->vout[*txr_ungrouped.change_pos].scriptPubKey, tmp_cc.destChange);
         }
 
-        auto txr_grouped = CreateTransactionInternal(wallet, vecSend, change_pos, tmp_cc, sign);
+        auto txr_grouped = CreateTransactionInternal(wallet, vecSend, change_pos, tmp_cc, sign, allow_pq_change_upgrade);
         // if fee of this alternative one is within the range of the max fee, we use this one
         const bool use_aps{txr_grouped.has_value() ? (txr_grouped->fee <= txr_ungrouped.fee + wallet.m_max_aps_fee) : false};
         TRACE5(coin_selection, aps_create_tx_internal,

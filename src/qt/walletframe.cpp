@@ -249,6 +249,13 @@ void WalletFrame::backupWallet()
         walletView->backupWallet();
 }
 
+void WalletFrame::migrateToQuantumSafe()
+{
+    WalletView *walletView = currentWalletView();
+    if (walletView)
+        walletView->migrateToQuantumSafe();
+}
+
 void WalletFrame::changePassphrase()
 {
     WalletView *walletView = currentWalletView();

@@ -314,6 +314,18 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "stop", 0, "wait" },
     { "addnode", 2, "v2transport" },
     { "addconnection", 2, "v2transport" },
+    // Post-quantum migration and Emergency Rescue RPCs (WO-015, WO-017)
+    { "migratetopq", 1, "dry_run" },
+    { "migratetopq", 2, "fee_rate" },
+    { "migratetopq", 3, "max_tx_weight" },
+    { "postrescuecommitment", 3, "burn_amount" },
+    { "buildrescueplan", 1, "options" },
+    { "buildrescueplan", 1, "input_paths" },
+    { "buildrescueplan", 1, "fee_rates" },
+    { "buildrescueplan", 1, "lock_inputs" },
+    { "buildrescueplan", 1, "acknowledge_seed_reveal" },
+    { "broadcastrescuereveal", 0, "plan" },
+    { "broadcastrescuereveal", 1, "fee_tier" },
 };
 // clang-format on
 

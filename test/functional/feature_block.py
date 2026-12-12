@@ -88,6 +88,9 @@ class FullBlockTest(BitcoinTestFramework):
         self.extra_args = [[
             '-acceptnonstdtxn=1',  # This is a consensus block test, we don't care about tx policy
             '-testactivationheight=bip34@2',
+            # Test the block size rules mainnet runs today: ABWL (adaptive block
+            # weight) is not active there. 0 turns it off.
+            '-testactivationheight=abwl@0',
         ]]
 
     def run_test(self):
@@ -634,8 +637,8 @@ class FullBlockTest(BitcoinTestFramework):
         self.move_tip(44)
         b47 = self.next_block(47)
         target = uint256_from_compact(b47.nBits)
-        while b47.sha256 <= target:
-            # Rehash nonces until an invalid too-high-hash block is found.
+        while b47.calc_pow_hash() <= target:
+            # Try nonces until the proof-of-work (scrypt) hash is too high.
             b47.nNonce += 1
             b47.rehash()
         self.send_blocks([b47], False, force_send=True, reject_reason='high-hash', reconnect=True)
@@ -658,7 +661,9 @@ class FullBlockTest(BitcoinTestFramework):
         self.log.info("Reject a block with incorrect POW limit")
         self.move_tip(44)
         b50 = self.next_block(50)
-        b50.nBits = b50.nBits - 1
+        # Up to height 126000 Marscoin accepts a difficulty within 50% of the
+        # expected one, so nBits - 1 passes. A target four times smaller doesn't.
+        b50.nBits = 0x201fffff
         b50.solve()
         self.send_blocks([b50], False, force_send=True, reject_reason='bad-diffbits', reconnect=True)
 
@@ -1307,8 +1312,10 @@ class FullBlockTest(BitcoinTestFramework):
         self.send_blocks([block], True, timeout=2440)
 
         self.log.info("Reject a block with an invalid block header version")
+        # Marscoin rejects legacy block versions (1 to 4, no auxpow chain ID)
+        # from the merge-mining start, before the BIP version checks.
         b_v1 = self.next_block('b_v1', version=1)
-        self.send_blocks([b_v1], success=False, force_send=True, reject_reason='bad-version(0x00000001)', reconnect=True)
+        self.send_blocks([b_v1], success=False, force_send=True, reject_reason='late-legacy-block', reconnect=True)
 
         self.move_tip(chain1_tip + 2)
         b_cb34 = self.next_block('b_cb34')
@@ -1348,7 +1355,7 @@ class FullBlockTest(BitcoinTestFramework):
         tx.rehash()
         return tx
 
-    def next_block(self, number, spend=None, additional_coinbase_value=0, *, script=None, version=4):
+    def next_block(self, number, spend=None, additional_coinbase_value=0, *, script=None, version=None):
         if script is None:
             script = CScript([OP_TRUE])
         if self.tip is None:

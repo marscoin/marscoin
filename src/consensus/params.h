@@ -115,11 +115,25 @@ struct Params {
       */
     bool enforce_BIP94;
     bool fPowNoRetargeting;
+    bool fPowUseRandomX{false};
+    /**
+     * RandomX key binding (doc/quantum-randomx-key-binding-v1.md). From this
+     * height on, a RandomX chain keys each block with the hash of an earlier
+     * block of its own chain, chosen every nRandomXSeedEpoch blocks with a lag
+     * of nRandomXSeedLag, and merged-mined (auxpow) blocks are invalid. Below
+     * it the key is the hashed header's hashPrevBlock.
+     */
+    int nRandomXKeyBindingHeight{std::numeric_limits<int>::max()};
+    int nRandomXSeedEpoch{2048};
+    int nRandomXSeedLag{64};
+    bool IsRandomXKeyBound(int height) const { return fPowUseRandomX && height >= nRandomXKeyBindingHeight; }
+    /** Use ASERT (anchored at nASERTAnchor) at every height instead of mainnet's height schedule. */
+    bool fPowAlwaysAsert{false};
     int64_t nPowTargetSpacing;
     int64_t nPowTargetTimespan;
-    int64_t nASERTAnchor;
-    int64_t nASERTHalfLife;
-    int64_t nASERTSpacing;
+    int64_t nASERTAnchor{0};
+    int64_t nASERTHalfLife{0};
+    int64_t nASERTSpacing{0};
     std::chrono::seconds PowTargetSpacing() const
     {
         return std::chrono::seconds{nPowTargetSpacing};
@@ -152,6 +166,63 @@ struct Params {
             return SegwitHeight;
         } // no default case, so the compiler can warn about missing cases
         return std::numeric_limits<int>::max();
+    }
+
+    /** Adaptive Block Weight Limit activation height. 0 = not activated. */
+    int nABWLActivationHeight{0};
+
+    /**
+     * Post-quantum witness v2 (P2WPQH) activation height. 0 = not activated.
+     * A buried height rather than a BIP9 deployment: the auxpow chain ID
+     * occupies the upper version bits, so merged-mined blocks can't signal.
+     */
+    int nPQWitnessActivationHeight{0};
+
+    /**
+     * Whether post-quantum witness v2 (P2WPQH) spends are verified by consensus
+     * in a block at the given height. Wallet safety checks use the same
+     * function, so changing the activation rule here updates both.
+     */
+    bool IsPQWitnessActive(int height) const
+    {
+        return nPQWitnessActivationHeight > 0 && height >= nPQWitnessActivationHeight;
+    }
+
+    /**
+     * Emergency rescue commitment indexing activation height (H_r, WO-013 / MQ-36).
+     * 0 = inactive. Ships alongside nPQWitnessActivationHeight so holders can post
+     * pre-emptive MRC commitments before any emergency.
+     */
+    int nRescueHeight{0};
+
+    /**
+     * Break-glass soft-fork activation height (H_bg, WO-014 / MQ-38).
+     * ALWAYS 0 in normal releases; set only by an emergency release (tip + L).
+     */
+    int nBreakGlassHeight{0};
+
+    /** Locked Emergency Rescue timing & burn parameters (doc/quantum-emergency-rescue-v1.md, D-08). */
+    int nRescueRevealDelay{720};          //!< D: blocks between commitment and reveal (~24.6 h)
+    int nRescueCommitLifetime{63000};     //!< E: blocks after max(c, H_bg) until expiry (~89.7 d)
+    int nRescueKeyGracePeriod{10080};     //!< W: grace blocks after H_bg before type 0x01 (~14.3 d)
+    int nRescueBreakGlassLead{1440};      //!< L: emergency lead time (~2 d); mempool cutoff = L/10
+    int64_t nRescueCommitBurn{1000000};   //!< Minimum burned value per MRC output (0.01 MARS)
+
+    bool IsRescueActive(int height) const
+    {
+        return nRescueHeight > 0 && height >= nRescueHeight;
+    }
+
+    bool IsBreakGlassActive(int height) const
+    {
+        return nBreakGlassHeight > 0 && height >= nBreakGlassHeight;
+    }
+
+    bool IsBreakGlassMempoolCutoff(int next_height) const
+    {
+        if (nBreakGlassHeight <= 0) return false;
+        const int cutoff_lead = nRescueBreakGlassLead / 10;
+        return next_height >= nBreakGlassHeight - cutoff_lead;
     }
 
     /** Auxpow parameters */

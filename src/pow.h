@@ -8,18 +8,38 @@
 
 #include <consensus/params.h>
 
+#include <optional>
 #include <stdint.h>
 
 class CBlockHeader;
 class CBlockIndex;
+class CPureBlockHeader;
 class uint256;
 
 unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params&);
 unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params&);
 
+/** Check whether a compact target nBits is valid and within params.powLimit. */
+bool IsValidCompactTarget(unsigned int nBits, const Consensus::Params& params);
 /** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
 bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&);
 bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Params&);
+/** Return false if these consensus params need a proof-of-work algorithm this build lacks. */
+bool IsProofOfWorkSupported(const Consensus::Params& params);
+/** Compute the proof-of-work hash, or std::nullopt if it cannot be computed. */
+/** Which RandomX cache to hash with. Local mining has its own, so grinding
+ *  never blocks the validation of headers and blocks from peers. */
+enum class PowHashCache { VALIDATION, MINING };
+std::optional<uint256> GetProofOfWorkHash(const CPureBlockHeader& header, const Consensus::Params& params, PowHashCache cache = PowHashCache::VALIDATION);
+/** RandomX hash of a header with an explicit key; nullopt if it can't be computed. */
+std::optional<uint256> GetRandomXHash(const CPureBlockHeader& header, const uint256& key, PowHashCache cache = PowHashCache::VALIDATION);
+/** Height of the block whose hash keys RandomX for a block at `height` under key binding. */
+int RandomXSeedHeight(int height, const Consensus::Params& params);
+/** RandomX key, under key binding, for the block that extends `prev`. */
+uint256 GetRandomXSeedKey(const CBlockIndex& prev, const Consensus::Params& params);
+/** Proof-of-work check of a header's own RandomX hash with an explicit key. */
+bool CheckProofOfWorkWithKey(const CPureBlockHeader& header, unsigned int nBits, const uint256& key, const Consensus::Params& params, PowHashCache cache = PowHashCache::VALIDATION);
+bool CheckProofOfWork(const CPureBlockHeader& header, unsigned int nBits, const Consensus::Params& params, PowHashCache cache = PowHashCache::VALIDATION);
 
 /**
  * Return false if the proof-of-work requirement specified by new_nbits at a

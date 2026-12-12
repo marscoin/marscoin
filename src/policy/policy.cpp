@@ -10,6 +10,7 @@
 #include <coins.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
+#include <consensus/rescue.h>
 #include <consensus/validation.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
@@ -91,7 +92,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool rescue_active, CAmount rescue_min_burn, bool breakglass_active)
 {
     if (tx.version > TX_MAX_STANDARD_VERSION || tx.version < 1) {
         reason = "version";
@@ -131,6 +132,34 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     unsigned int nDataOut = 0;
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
+        if (rescue_active) {
+            uint256 aid_unused, sdp_unused, root_unused;
+            // Canonical MRC v1 commitment outputs paying >= COMMIT_BURN may be
+            // batched many-per-transaction by stateless aggregators (spec section 3.3).
+            if (rescue::ParseCommitmentOutput(txout, rescue_min_burn, aid_unused, sdp_unused, root_unused)) {
+                continue;
+            }
+        }
+        if (rescue::IsRevealScript(txout.scriptPubKey)) {
+            if (!breakglass_active) {
+                // Reject MRR v1 reveal outputs by policy while break-glass is inactive
+                // so accidental early broadcast cannot leak secret X on P2P (L1).
+                reason = "rescue-reveal-inactive";
+                return false;
+            }
+            if (txout.nValue == 0) {
+                // Canonical value-0 MRR v1 reveal outputs are exempt from MAX_OP_RETURN_RELAY
+                // ONLY once break-glass (H_bg) is active AND payload decodes cleanly (P2-4 / P1-M3).
+                std::vector<unsigned char> payload;
+                std::vector<rescue::RescueClaim> claims;
+                std::string decode_err;
+                if (rescue::ExtractRevealPayload(txout.scriptPubKey, payload) &&
+                    rescue::DecodeRevealPayload(payload, claims, decode_err)) {
+                    nDataOut++;
+                    continue;
+                }
+            }
+        }
         if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType)) {
             reason = "scriptpubkey";
             return false;
@@ -147,7 +176,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
         }
     }
 
-    // only one OP_RETURN txout is permitted
+    // only one non-MRC OP_RETURN txout is permitted
     if (nDataOut > 1) {
         reason = "multi-op-return";
         return false;

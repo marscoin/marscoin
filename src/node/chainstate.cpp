@@ -134,11 +134,26 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         assert(chainstate->CanFlushToDisk());
 
         if (!is_coinsview_empty(chainstate)) {
+            if (chainstate->m_from_snapshot_blockhash && chainman.GetConsensus().nBreakGlassHeight > 0) {
+                return {ChainstateLoadStatus::FAILURE, _("Cannot run an unvalidated AssumeUTXO snapshot chainstate while emergency break-glass rescue is configured. Please finish initial block download without a snapshot.")};
+            }
             // LoadChainTip initializes the chain based on CoinsTip()'s best block
             if (!chainstate->LoadChainTip()) {
                 return {ChainstateLoadStatus::FAILURE, _("Error initializing block database")};
             }
             assert(chainstate->m_chain.Tip() != nullptr);
+            if (!chainstate->SyncRescueDB()) {
+                if (chainman.m_blockman.IsPruneMode()) {
+                    return {ChainstateLoadStatus::FAILURE, _("Error synchronizing emergency rescue index on a pruned node. Please restart with -reindex.")};
+                }
+                return {ChainstateLoadStatus::FAILURE, _("Error synchronizing emergency rescue index. Please restart with -reindex-chainstate.")};
+            }
+        } else if (auto* rdb = chainstate->GetRescueDB(); rdb && !rdb->GetBestBlock().IsNull()) {
+            // CoinsDB was never flushed before an unclean shutdown while RescueDB already
+            // persisted blocks. Wipe RescueDB so replay from genesis starts cleanly.
+            LogPrintf("CompleteChainstateInitialization(): wiping stale RescueDB (%s) while CoinsDB is empty\n",
+                      rdb->GetBestBlock().GetHex());
+            chainstate->WipeRescueDB();
         }
     }
 

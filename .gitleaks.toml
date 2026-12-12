@@ -11,7 +11,7 @@ useDefault = true
 [[allowlists]]
 description = "Vendored third-party crypto sources and public test-vector data"
 paths = [
-  '''^src/crypto/oqs_vendor/''',
+  '''^src/crypto/oqs_vendor/''', # Historical PR commits only (directory removed; replaced by vendored slhdsa-c)
   '''^src/crypto/randomx_vendor/''',
   '''^src/test/data/''',
 ]

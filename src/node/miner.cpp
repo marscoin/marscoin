@@ -10,12 +10,15 @@
 #include <coins.h>
 #include <common/args.h>
 #include <consensus/amount.h>
+#include <consensus/blockweight.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/rescue.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <logging.h>
+#include <node/rescue_db.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <pow.h>
@@ -25,6 +28,8 @@
 #include <validation.h>
 
 #include <algorithm>
+#include <map>
+#include <optional>
 #include <utility>
 
 namespace node {
@@ -32,6 +37,11 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 {
     int64_t nOldTime = pblock->nTime;
     int64_t nNewTime{std::max<int64_t>(pindexPrev->GetMedianTimePast() + 1, TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()))};
+    // Where BIP94 is enforced (regtest, testnet4), the first block of a
+    // difficulty period may be at most MAX_TIMEWARP earlier than its parent.
+    if (consensusParams.enforce_BIP94 && (pindexPrev->nHeight + 1) % consensusParams.DifficultyAdjustmentInterval() == 0) {
+        nNewTime = std::max<int64_t>(nNewTime, pindexPrev->GetBlockTime() - MAX_TIMEWARP);
+    }
 
     if (nOldTime < nNewTime) {
         pblock->nTime = nNewTime;
@@ -121,13 +131,31 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
     assert(pindexPrev != nullptr);
     nHeight = pindexPrev->nHeight + 1;
 
-    pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
+    if (chainparams.GetConsensus().IsBreakGlassActive(nHeight) &&
+        !rescue::IsOutputAllowedUnderBreakGlass(CTxOut{0, m_options.coinbase_output_script})) {
+        throw std::runtime_error("Break-glass active: coinbase payout script must be P2WPQH (witness v2) or OP_RETURN");
+    }
 
+    // Apply adaptive block weight limit if active
+    {
+        const int64_t dynamic_limit = GetAdaptiveBlockWeightLimit(pindexPrev, chainparams.GetConsensus());
+        const size_t effective_max = static_cast<size_t>(dynamic_limit) - m_options.coinbase_max_additional_weight;
+        // Cap at the dynamic ceiling (miner's -blockmaxweight can further reduce, never exceed)
+        const_cast<Options&>(m_options).nBlockMaxWeight = std::min(m_options.nBlockMaxWeight, effective_max);
+    }
+
+    pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
     // -regtest only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
     if (chainparams.MineBlocksOnDemand()) {
         pblock->nVersion = gArgs.GetIntArg("-blockversion", pblock->nVersion);
+        // The block has no auxpow; an auxpow flag would make serializing it abort.
+        pblock->SetAuxpowVersion(false);
     }
+    // The auxpow chain ID occupies the upper version bits; blocks without it
+    // fail the strict chain-ID check (auxpow.cpp). It is set last, so that
+    // -blockversion only sets the lower bits.
+    pblock->SetChainId(chainparams.GetConsensus().nAuxpowChainId);
 
     pblock->nTime = TicksSinceEpoch<std::chrono::seconds>(NodeClock::now());
     m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
@@ -291,6 +319,31 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, std::ve
 void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSelected, int& nDescendantsUpdated)
 {
     AssertLockHeld(mempool.cs);
+    AssertLockHeld(::cs_main);
+
+    const Consensus::Params& bg_cp = chainparams.GetConsensus();
+    const bool bg_active = bg_cp.IsBreakGlassActive(nHeight);
+    size_t block_rescue_derivations{0};
+    std::map<uint256, uint32_t> block_newly_consumed;
+    std::map<std::pair<uint256, std::optional<uint32_t>>, rescue::AidActiveLookupResult> block_aid_cache;
+    std::optional<CCoinsViewMemPool> bg_view_mempool;
+    if (bg_active) {
+        bg_view_mempool.emplace(&m_chainstate.CoinsTip(), mempool);
+    }
+    auto bg_lookup = [this, &bg_cp, &block_aid_cache](
+                         const uint256& aid,
+                         std::optional<uint32_t> override_idx,
+                         const rescue::CommitmentAuthFn& is_authentic) -> rescue::AidActiveLookupResult {
+        auto key = std::make_pair(aid, override_idx);
+        if (auto it = block_aid_cache.find(key); it != block_aid_cache.end()) {
+            return it->second;
+        }
+        node::RescueDB* rdb = m_chainstate.GetRescueDB();
+        rescue::AidActiveLookupResult res = rdb
+            ? rdb->LookupActiveCommitment(aid, nHeight, bg_cp, override_idx, is_authentic)
+            : rescue::AidActiveLookupResult{};
+        return block_aid_cache.emplace(std::move(key), std::move(res)).first->second;
+    };
 
     // mapModifiedTx will store sorted packages after they are modified
     // because some of their txs are already in the block
@@ -413,6 +466,46 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
         // Package can be added. Sort the entries in a valid order.
         std::vector<CTxMemPool::txiter> sortedEntries;
         SortForBlock(ancestors, sortedEntries);
+
+        // Under active break-glass, enforce per-block MAX_BLOCK_RESCUE_DERIVATIONS,
+        // expiry, and in-block AID consumption consistency before adding to the
+        // template so TestBlockValidity never halts mining (WO-026 P1-H5).
+        if (bg_active) {
+            size_t tmp_derivs = block_rescue_derivations;
+            auto tmp_consumed = block_newly_consumed;
+            bool bg_ok = true;
+            for (const CTxMemPool::txiter& sit : sortedEntries) {
+                const CTransaction& stx = sit->GetTx();
+                std::vector<CTxOut> prevs;
+                prevs.reserve(stx.vin.size());
+                for (const CTxIn& in : stx.vin) {
+                    Coin coin;
+                    if (!bg_view_mempool->GetCoin(in.prevout, coin)) {
+                        bg_ok = false;
+                        break;
+                    }
+                    prevs.push_back(std::move(coin.out));
+                }
+                if (!bg_ok) break;
+                std::string rsn, dbg;
+                if (!rescue::ValidateBreakGlassTx(
+                        stx,
+                        [&](size_t idx) -> const CTxOut& { return prevs[idx]; },
+                        nHeight, bg_cp, bg_lookup, &tmp_consumed, tmp_derivs, rsn, dbg)) {
+                    bg_ok = false;
+                    break;
+                }
+            }
+            if (!bg_ok) {
+                if (fUsingModified) {
+                    mapModifiedTx.get<ancestor_score>().erase(modit);
+                }
+                failedTx.insert(iter->GetSharedTx()->GetHash());
+                continue;
+            }
+            block_rescue_derivations = tmp_derivs;
+            block_newly_consumed = std::move(tmp_consumed);
+        }
 
         for (size_t i = 0; i < sortedEntries.size(); ++i) {
             AddToBlock(sortedEntries[i]);

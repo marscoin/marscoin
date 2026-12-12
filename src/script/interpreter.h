@@ -143,6 +143,10 @@ enum : uint32_t {
     // Making unknown public key versions (in BIP 342 scripts) non-standard
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE = (1U << 20),
 
+    // Post-quantum witness v2 (SPHINCS+ signature verification)
+    //
+    SCRIPT_VERIFY_WITNESS_V2 = (1U << 21),
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -159,7 +163,8 @@ struct PrecomputedTransactionData
     uint256 m_outputs_single_hash;
     uint256 m_spent_amounts_single_hash;
     uint256 m_spent_scripts_single_hash;
-    //! Whether the 5 fields above are initialized.
+    //! Whether the 5 fields above are initialized. Both the BIP341 and the
+    //! P2WPQH signature hashes use them.
     bool m_bip341_taproot_ready = false;
 
     // BIP143 precomputed data (double-SHA256).
@@ -193,6 +198,7 @@ enum class SigVersion
     WITNESS_V0 = 1,  //!< Witness v0 (P2WPKH and P2WSH); see BIP 141
     TAPROOT = 2,     //!< Witness v1 with 32-byte program, not BIP16 P2SH-wrapped, key path spending; see BIP 341
     TAPSCRIPT = 3,   //!< Witness v1 with 32-byte program, not BIP16 P2SH-wrapped, script path spending, leaf version 0xc0; see BIP 342
+    WITNESS_V2_PQ = 4, //!< Witness v2 with 32-byte program, post-quantum SPHINCS+ key spending
 };
 
 struct ScriptExecutionData
@@ -227,6 +233,7 @@ struct ScriptExecutionData
 static constexpr size_t WITNESS_V0_SCRIPTHASH_SIZE = 32;
 static constexpr size_t WITNESS_V0_KEYHASH_SIZE = 20;
 static constexpr size_t WITNESS_V1_TAPROOT_SIZE = 32;
+static constexpr size_t WITNESS_V2_PQ_PROGRAM_SIZE = 32;
 
 static constexpr uint8_t TAPROOT_LEAF_MASK = 0xfe;
 static constexpr uint8_t TAPROOT_LEAF_TAPSCRIPT = 0xc0;
@@ -265,6 +272,12 @@ public:
          return false;
     }
 
+    /** Verify a P2WPQH (witness v2) signature payload: [param id][signature][optional hash type]. */
+    virtual bool CheckPQSignature(Span<const unsigned char> sig_payload, uint8_t param_set_id, Span<const unsigned char> pubkey, ScriptError* serror = nullptr) const
+    {
+        return false;
+    }
+
     virtual ~BaseSignatureChecker() = default;
 };
 
@@ -280,6 +293,16 @@ enum class MissingDataBehavior
 template<typename T>
 bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb);
 
+/** Whether hash_type is a valid P2WPQH signature hash type (the BIP341 set). */
+bool IsValidPQHashType(uint8_t hash_type);
+
+/** Compute the P2WPQH signature hash (doc/quantum-p2wpqh-sighash-v1.md).
+ *  Requires the BIP341 precomputed data and all spent outputs. Returns false for
+ *  an invalid hash type, SIGHASH_SINGLE without a matching output, or missing
+ *  data (subject to mdb). */
+template<typename T>
+bool SignatureHashPQ(uint256& hash_out, const T& tx_to, uint32_t in_pos, uint8_t hash_type, uint8_t param_set_id, Span<const unsigned char> pubkey, const PrecomputedTransactionData& cache, MissingDataBehavior mdb);
+
 template <class T>
 class GenericTransactionSignatureChecker : public BaseSignatureChecker
 {
@@ -293,6 +316,7 @@ private:
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
+    virtual bool VerifyPQSignature(const uint256& sighash, uint8_t param_set_id, Span<const unsigned char> pubkey, Span<const unsigned char> sig_payload) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
@@ -301,6 +325,7 @@ public:
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
+    bool CheckPQSignature(Span<const unsigned char> sig_payload, uint8_t param_set_id, Span<const unsigned char> pubkey, ScriptError* serror = nullptr) const override;
 };
 
 using TransactionSignatureChecker = GenericTransactionSignatureChecker<CTransaction>;
@@ -331,6 +356,11 @@ public:
     bool CheckSequence(const CScriptNum& nSequence) const override
     {
         return m_checker.CheckSequence(nSequence);
+    }
+
+    bool CheckPQSignature(Span<const unsigned char> sig_payload, uint8_t param_set_id, Span<const unsigned char> pubkey, ScriptError* serror = nullptr) const override
+    {
+        return m_checker.CheckPQSignature(sig_payload, param_set_id, pubkey, serror);
     }
 };
 

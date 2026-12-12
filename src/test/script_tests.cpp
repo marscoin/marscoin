@@ -7,6 +7,8 @@
 
 #include <common/system.h>
 #include <core_io.h>
+#include <crypto/pq_sphincs.h>
+#include <crypto/sha256.h>
 #include <key.h>
 #include <rpc/util.h>
 #include <script/script.h>
@@ -1706,6 +1708,143 @@ BOOST_AUTO_TEST_CASE(compute_tapleaf)
 
     BOOST_CHECK_EQUAL(ComputeTapleafHash(0xc0, Span(script)), tlc0);
     BOOST_CHECK_EQUAL(ComputeTapleafHash(0xc2, Span(script)), tlc2);
+}
+
+BOOST_AUTO_TEST_CASE(p2wpqh_spend_verifies)
+{
+    // SLH-DSA is part of every build, so a P2WPQH spend verifies without any
+    // configure option.
+    using pq::sphincs::ParameterSet;
+    std::vector<unsigned char> pubkey, privkey;
+    std::string error;
+    BOOST_REQUIRE(pq::sphincs::GenerateKeypair(ParameterSet::SLH_DSA_SHA2_128S, pubkey, privkey, error));
+    const uint8_t param_set_id{static_cast<uint8_t>(ParameterSet::SLH_DSA_SHA2_128S)};
+    uint256 program;
+    CSHA256().Write(&param_set_id, 1).Write(pubkey.data(), pubkey.size()).Finalize(program.begin());
+    const CScript script_pubkey{CScript() << OP_2 << ToByteVector(program)};
+
+    FlatSigningProvider provider;
+    provider.pq_keys[program] = PQKeyData{param_set_id, pubkey, privkey};
+
+    const CAmount amount{50'000};
+    const CMutableTransaction credit{BuildCreditingTransaction(script_pubkey, amount)};
+    CMutableTransaction spend{BuildSpendingTransaction(CScript(), CScriptWitness(), CTransaction(credit))};
+    // The input has no witness yet, so force the precomputation the signature
+    // hash needs, as the wallet does when signing.
+    PrecomputedTransactionData txdata;
+    txdata.Init(spend, {credit.vout[0]}, /*force=*/true);
+
+    SignatureData sigdata;
+    BOOST_REQUIRE(ProduceSignature(provider, MutableTransactionSignatureCreator(spend, 0, amount, &txdata, SIGHASH_ALL), script_pubkey, sigdata));
+    UpdateInput(spend.vin[0], sigdata);
+    BOOST_REQUIRE_EQUAL(spend.vin[0].scriptWitness.stack.size(), 3U);
+
+    const unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_WITNESS_V2};
+    ScriptError serror;
+    BOOST_CHECK(VerifyScript(spend.vin[0].scriptSig, script_pubkey, &spend.vin[0].scriptWitness, flags,
+                             MutableTransactionSignatureChecker(&spend, 0, amount, txdata, MissingDataBehavior::FAIL), &serror));
+    BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
+
+    // Changing an output invalidates the signature.
+    CMutableTransaction tampered{spend};
+    tampered.vout[0].nValue -= 1;
+    PrecomputedTransactionData tampered_txdata;
+    tampered_txdata.Init(tampered, {credit.vout[0]});
+    BOOST_CHECK(!VerifyScript(tampered.vin[0].scriptSig, script_pubkey, &tampered.vin[0].scriptWitness, flags,
+                              MutableTransactionSignatureChecker(&tampered, 0, amount, tampered_txdata, MissingDataBehavior::FAIL), &serror));
+    BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_PQ_SIG_VERIFY);
+}
+
+BOOST_AUTO_TEST_CASE(p2wpqh_param_set_table_and_p2sh_wrapped)
+{
+    using pq::sphincs::GetParamSetInfo;
+    using pq::sphincs::ParameterSet;
+
+    // Parameter-set table checks (MQ-14): 0x00 retired, 0x01 active, unknown rejected.
+    BOOST_CHECK(GetParamSetInfo(uint8_t{0x00}) == nullptr);
+    BOOST_CHECK(GetParamSetInfo(uint8_t{0x02}) == nullptr);
+    BOOST_CHECK(GetParamSetInfo(uint8_t{0xff}) == nullptr);
+    const auto* info = GetParamSetInfo(ParameterSet::SLH_DSA_SHA2_128S);
+    BOOST_REQUIRE(info != nullptr);
+    BOOST_CHECK_EQUAL(info->public_key_size, 32U);
+    BOOST_CHECK_EQUAL(info->secret_key_size, 64U);
+    BOOST_CHECK_EQUAL(info->signature_size, 7856U);
+    BOOST_CHECK_EQUAL(info->seed_size, 16U);
+    BOOST_CHECK_EQUAL(pq::sphincs::PublicKeySize(ParameterSet::SLH_DSA_SHA2_128S), 32U);
+    BOOST_CHECK_EQUAL(pq::sphincs::SecretKeySize(ParameterSet::SLH_DSA_SHA2_128S), 64U);
+    BOOST_CHECK_EQUAL(pq::sphincs::MaxPublicKeySize(), 32U);
+    BOOST_CHECK_EQUAL(pq::sphincs::MaxSignatureSize(), 7856U);
+
+    const std::vector<unsigned char> dummy_program(32, 0x42);
+    const CScript native_v2{CScript() << OP_2 << dummy_program};
+    const CAmount amount{10'000};
+    const unsigned int pq_flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_WITNESS_V2};
+
+    // Wrong witness stack size rejected.
+    {
+        const CMutableTransaction credit{BuildCreditingTransaction(native_v2, amount)};
+        CScriptWitness wit;
+        wit.stack = {std::vector<unsigned char>(10, 0x01)};
+        const CMutableTransaction spend{BuildSpendingTransaction(CScript(), wit, CTransaction(credit))};
+        PrecomputedTransactionData txdata;
+        txdata.Init(spend, {credit.vout[0]}, /*force=*/true);
+        ScriptError serror;
+        BOOST_CHECK(!VerifyScript(spend.vin[0].scriptSig, native_v2, &spend.vin[0].scriptWitness, pq_flags,
+                                  MutableTransactionSignatureChecker(&spend, 0, amount, txdata, MissingDataBehavior::FAIL), &serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+    }
+
+    // Retired parameter set 0x00 and unknown 0x02 rejected.
+    for (uint8_t bad_id : {uint8_t{0x00}, uint8_t{0x02}}) {
+        const CMutableTransaction credit{BuildCreditingTransaction(native_v2, amount)};
+        CScriptWitness wit;
+        wit.stack = {std::vector<unsigned char>(1 + 7856, bad_id), {bad_id}, std::vector<unsigned char>(32, 0x11)};
+        const CMutableTransaction spend{BuildSpendingTransaction(CScript(), wit, CTransaction(credit))};
+        PrecomputedTransactionData txdata;
+        txdata.Init(spend, {credit.vout[0]}, /*force=*/true);
+        ScriptError serror;
+        BOOST_CHECK(!VerifyScript(spend.vin[0].scriptSig, native_v2, &spend.vin[0].scriptWitness, pq_flags,
+                                  MutableTransactionSignatureChecker(&spend, 0, amount, txdata, MissingDataBehavior::FAIL), &serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_PQ_UNSUPPORTED_PARAM_SET);
+    }
+
+    // Wrong public key length rejected via table lookup.
+    {
+        const CMutableTransaction credit{BuildCreditingTransaction(native_v2, amount)};
+        CScriptWitness wit;
+        wit.stack = {std::vector<unsigned char>(1 + 7856, 0x01), {0x01}, std::vector<unsigned char>(31, 0x11)};
+        const CMutableTransaction spend{BuildSpendingTransaction(CScript(), wit, CTransaction(credit))};
+        PrecomputedTransactionData txdata;
+        txdata.Init(spend, {credit.vout[0]}, /*force=*/true);
+        ScriptError serror;
+        BOOST_CHECK(!VerifyScript(spend.vin[0].scriptSig, native_v2, &spend.vin[0].scriptWitness, pq_flags,
+                                  MutableTransactionSignatureChecker(&spend, 0, amount, txdata, MissingDataBehavior::FAIL), &serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_PQ_PUBKEY_SIZE);
+    }
+
+    // P2SH-wrapped witness v2 (BIP341-style): consensus treats as unknown witness
+    // program (passes without DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM), while
+    // standard policy rejects it.
+    {
+        const CScript p2sh_spk{GetScriptForDestination(ScriptHash(native_v2))};
+        const CScript script_sig{CScript() << ToByteVector(native_v2)};
+        const CMutableTransaction credit{BuildCreditingTransaction(p2sh_spk, amount)};
+        CScriptWitness wit;
+        wit.stack = {std::vector<unsigned char>{0x01}};
+        const CMutableTransaction spend{BuildSpendingTransaction(script_sig, wit, CTransaction(credit))};
+        PrecomputedTransactionData txdata;
+        txdata.Init(spend, {credit.vout[0]}, /*force=*/true);
+        ScriptError serror;
+
+        BOOST_CHECK(VerifyScript(spend.vin[0].scriptSig, p2sh_spk, &spend.vin[0].scriptWitness, pq_flags,
+                                 MutableTransactionSignatureChecker(&spend, 0, amount, txdata, MissingDataBehavior::FAIL), &serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
+
+        BOOST_CHECK(!VerifyScript(spend.vin[0].scriptSig, p2sh_spk, &spend.vin[0].scriptWitness,
+                                  pq_flags | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM,
+                                  MutableTransactionSignatureChecker(&spend, 0, amount, txdata, MissingDataBehavior::FAIL), &serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

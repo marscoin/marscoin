@@ -11,6 +11,7 @@
 #include <qt/optionsmodel.h>
 #include <qt/overviewpage.h>
 #include <qt/platformstyle.h>
+#include <qt/quantummigrationdialog.h>
 #include <qt/receivecoinsdialog.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/signverifymessagedialog.h>
@@ -79,6 +80,7 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     connect(overviewPage, &OverviewPage::transactionClicked, transactionView, qOverload<const QModelIndex&>(&TransactionView::focusTransaction));
 
     connect(overviewPage, &OverviewPage::outOfSyncWarningClicked, this, &WalletView::outOfSyncWarningClicked);
+    connect(overviewPage, &OverviewPage::quantumMigrationRequested, this, &WalletView::migrateToQuantumSafe);
 
     connect(sendCoinsPage, &SendCoinsDialog::coinsSent, this, &WalletView::coinsSent);
     // Highlight transaction after send
@@ -232,6 +234,14 @@ void WalletView::changePassphrase()
 {
     auto dlg = new AskPassphraseDialog(AskPassphraseDialog::ChangePass, this);
     dlg->setModel(walletModel);
+    GUIUtil::ShowModalDialogAsynchronously(dlg);
+}
+
+void WalletView::migrateToQuantumSafe()
+{
+    auto dlg = new QuantumMigrationDialog(walletModel, this);
+    connect(dlg, &QuantumMigrationDialog::migrationCompleted, overviewPage, &OverviewPage::updateQuantumMigrationBanner);
+    connect(dlg, &QuantumMigrationDialog::migrationCompleted, walletModel, &WalletModel::pollBalanceChanged);
     GUIUtil::ShowModalDialogAsynchronously(dlg);
 }
 

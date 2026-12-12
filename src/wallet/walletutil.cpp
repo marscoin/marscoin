@@ -73,9 +73,9 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
         desc_prefix = "tr(" + xpub + "/86h";
         break;
     }
+    case OutputType::BECH32_PQ:
     case OutputType::UNKNOWN: {
-        // We should never have a DescriptorScriptPubKeyMan for an UNKNOWN OutputType,
-        // so if we get to this point something is wrong
+        // We should never generate an EC-key DescriptorScriptPubKeyMan for BECH32_PQ or UNKNOWN.
         assert(false);
     }
     } // no default case, so the compiler can warn about missing cases

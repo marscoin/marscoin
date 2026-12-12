@@ -89,9 +89,11 @@ class AssumeutxoTest(BitcoinTestFramework):
         self.log.info("  - snapshot file with mismatching network magic")
         invalid_magics = [
             # magic, name, real
-            [0xf9beb4d9, "main", True],
-            [0x0b110907, "test", True],
+            [0xfbc0b6db, "main", True],
+            [0xfaafdeed, "test", True],
+            [0xfcc1b7dc, "testnet4", True],
             [0x0a03cf40, "signet", True],
+            [0x4d5132fa, "marsqnet", True],
             [0x00000000, "", False],
             [0xffffffff, "", False],
         ]
@@ -147,7 +149,7 @@ class AssumeutxoTest(BitcoinTestFramework):
 
     def test_headers_not_synced(self, valid_snapshot_path):
         for node in self.nodes[1:]:
-            msg = "Unable to load UTXO snapshot: The base block header (3bb7ce5eba0be48939b7a521ac1ba9316afee2c7bada3a0cca24188e6d7d96c0) must appear in the headers chain. Make sure all headers are syncing, and call loadtxoutset again."
+            msg = "Unable to load UTXO snapshot: The base block header (cbcc14a936bba6ae1d346d4054bf95af7d5231c944b6292c36d02ef59a8d1085) must appear in the headers chain. Make sure all headers are syncing, and call loadtxoutset again."
             assert_raises_rpc_error(-32603, msg, node.loadtxoutset, valid_snapshot_path)
 
     def test_invalid_chainstate_scenarios(self):
@@ -206,7 +208,7 @@ class AssumeutxoTest(BitcoinTestFramework):
             block_hash = node.getblockhash(height)
             node.invalidateblock(block_hash)
             assert_equal(node.getblockcount(), height - 1)
-            msg = "Unable to load UTXO snapshot: The base block header (3bb7ce5eba0be48939b7a521ac1ba9316afee2c7bada3a0cca24188e6d7d96c0) is part of an invalid chain."
+            msg = "Unable to load UTXO snapshot: The base block header (cbcc14a936bba6ae1d346d4054bf95af7d5231c944b6292c36d02ef59a8d1085) is part of an invalid chain."
             assert_raises_rpc_error(-32603, msg, node.loadtxoutset, dump_output_path)
             node.reconsiderblock(block_hash)
 
@@ -295,16 +297,19 @@ class AssumeutxoTest(BitcoinTestFramework):
         # Load snapshot
         snapshot_node.loadtxoutset(snapshot['path'])
 
-        # Connect nodes and verify the ibd_node can sync-up the headers-chain from the snapshot_node
-        self.connect_nodes(ibd_node.index, snapshot_node.index)
+        # Connect nodes. Unlike upstream Bitcoin, AuxPoW block headers are read from disk
+        # (net_processing.cpp: ProcessMessage getheaders), so an AssumeUTXO node without
+        # historical blocks on disk intentionally ignores getheaders for unstored heights
+        # until background sync populates disk blocks. Verify it ignores the request safely
+        # and ibd_node keeps zero inflight block requests.
         snapshot_block_hash = snapshot['base_hash']
-        self.wait_until(lambda: next(filter(lambda x: x['hash'] == snapshot_block_hash, ibd_node.getchaintips()), default_value)['status'] == "headers-only")
+        with snapshot_node.assert_debug_log(["ProcessMessage: ignoring getheaders request that we do not have on disk yet"]):
+            self.connect_nodes(ibd_node.index, snapshot_node.index)
+            self.wait_until(lambda: len(ibd_node.getpeerinfo()) == 1)
+            time.sleep(1)
 
-        # Once the headers-chain is synced, the ibd_node must avoid requesting historical blocks from the snapshot_node.
-        # If it does request such blocks, the snapshot_node will ignore requests it cannot fulfill, causing the ibd_node
-        # to stall. This stall could last for up to 10 min, ultimately resulting in an abrupt disconnection due to the
-        # ibd_node's perceived unresponsiveness.
-        time.sleep(3)  # Sleep here because we can't detect when a node avoids requesting blocks from other peer.
+        # Ensure ibd_node does not stall with inflight historical block requests.
+        time.sleep(2)
         assert_equal(len(ibd_node.getpeerinfo()[0]['inflight']), 0)
 
         # Now disconnect nodes and finish background chain sync
@@ -550,9 +555,12 @@ class AssumeutxoTest(BitcoinTestFramework):
         n1.wait_until_stopped(timeout=5)
 
         self.log.info("Checking that blocks are segmented on disk")
+        # Marscoin's cached regtest blocks 0..199 exceed the 64 KiB -fastprune limit (~95 KiB),
+        # so the stale normal block at height 204 rolls NORMAL onto 00001 and ASSUMED uses 00002.
         assert self.has_blockfile(n1, "00000"), "normal blockfile missing"
-        assert self.has_blockfile(n1, "00001"), "assumed blockfile missing"
-        assert not self.has_blockfile(n1, "00002"), "too many blockfiles"
+        assert self.has_blockfile(n1, "00001"), "normal spillover blockfile missing"
+        assert self.has_blockfile(n1, "00002"), "assumed blockfile missing"
+        assert not self.has_blockfile(n1, "00003"), "too many blockfiles"
 
         self.log.info("Restarted node before snapshot validation completed, reloading...")
         self.restart_node(1, extra_args=self.extra_args[1])

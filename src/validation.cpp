@@ -13,8 +13,10 @@
 #include <checkqueue.h>
 #include <clientversion.h>
 #include <consensus/amount.h>
+#include <consensus/blockweight.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/rescue.h>
 #include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
@@ -380,6 +382,36 @@ void Chainstate::MaybeUpdateMempoolForReorg(
                 }
             }
         }
+        // If break-glass is active for the next block, evict any mempool tx that now
+        // violates B1/B2 (e.g., commitment became immature or expired after reorg — P1-H5).
+        const Consensus::Params& reorg_cp = m_chainman.GetConsensus();
+        const int reorg_next_h = m_chain.Tip()->nHeight + 1;
+        if (reorg_cp.IsBreakGlassActive(reorg_next_h)) {
+            const CCoinsViewMemPool view_mempool{&CoinsTip(), *m_mempool};
+            std::vector<CTxOut> prevs;
+            prevs.reserve(tx.vin.size());
+            for (const CTxIn& txin : tx.vin) {
+                Coin coin;
+                if (!view_mempool.GetCoin(txin.prevout, coin)) return true;
+                prevs.push_back(std::move(coin.out));
+            }
+            auto lookup_active = [this, reorg_next_h, &reorg_cp](
+                                     const uint256& aid,
+                                     std::optional<uint32_t> override_idx,
+                                     const rescue::CommitmentAuthFn& is_authentic) {
+                return m_rescue_db
+                    ? m_rescue_db->LookupActiveCommitment(aid, reorg_next_h, reorg_cp, override_idx, is_authentic)
+                    : rescue::AidActiveLookupResult{};
+            };
+            size_t steps = 0;
+            std::string rsn, dbg;
+            if (!rescue::ValidateBreakGlassTx(
+                    tx,
+                    [&](size_t idx) -> const CTxOut& { return prevs[idx]; },
+                    reorg_next_h, reorg_cp, lookup_active, /*newly_consumed=*/nullptr, steps, rsn, dbg)) {
+                return true;
+            }
+        }
         // Transaction is still valid and cached LockPoints are updated.
         return false;
     };
@@ -432,6 +464,13 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, TxValidationS
     // Call CheckInputScripts() to cache signature and script validity against current tip consensus rules.
     return CheckInputScripts(tx, state, view, flags, /* cacheSigStore= */ true, /* cacheFullScriptStore= */ true, txdata, validation_cache);
 }
+
+static bool CheckInputScriptsImpl(const CTransaction& tx, TxValidationState& state,
+                                  const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                                  bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                                  ValidationCache& validation_cache,
+                                  std::vector<CScriptCheck>* pvChecks,
+                                  unsigned int extra_mandatory_flags) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 namespace {
 
@@ -496,7 +535,9 @@ public:
                             /* m_coins_to_uncache */ coins_to_uncache,
                             /* m_test_accept */ test_accept,
                             /* m_allow_replacement */ false,
-                            /* m_allow_sibling_eviction */ true,
+                            // Marscoin never replaces mempool transactions (58e16509a2),
+                            // and TRUC sibling eviction would be a replacement too.
+                            /* m_allow_sibling_eviction */ false,
                             /* m_package_submission */ false,
                             /* m_package_feerates */ false,
                             /* m_client_maxfeerate */ {}, // checked by caller
@@ -546,7 +587,9 @@ public:
                             /* m_coins_to_uncache */ package_args.m_coins_to_uncache,
                             /* m_test_accept */ package_args.m_test_accept,
                             /* m_allow_replacement */ false,
-                            /* m_allow_sibling_eviction */ true,
+                            // Marscoin never replaces mempool transactions (58e16509a2),
+                            // and TRUC sibling eviction would be a replacement too.
+                            /* m_allow_sibling_eviction */ false,
                             /* m_package_submission */ true, // do not LimitMempoolSize in Finalize()
                             /* m_package_feerates */ false, // only 1 transaction
                             /* m_client_maxfeerate */ package_args.m_client_maxfeerate,
@@ -794,8 +837,18 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "coinbase");
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
+    const Consensus::Params& rescue_params{m_active_chainstate.m_chainman.GetConsensus()};
+    const int next_block_height{m_active_chainstate.m_chain.Height() + 1};
     std::string reason;
-    if (m_pool.m_opts.require_standard && !IsStandardTx(tx, m_pool.m_opts.max_datacarrier_bytes, m_pool.m_opts.permit_bare_multisig, m_pool.m_opts.dust_relay_feerate, reason)) {
+    if (m_pool.m_opts.require_standard && !IsStandardTx(
+            tx,
+            m_pool.m_opts.max_datacarrier_bytes,
+            m_pool.m_opts.permit_bare_multisig,
+            m_pool.m_opts.dust_relay_feerate,
+            reason,
+            rescue_params.IsRescueActive(next_block_height),
+            rescue_params.nRescueCommitBurn,
+            rescue_params.IsBreakGlassActive(next_block_height))) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
 
@@ -956,6 +1009,75 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // blocks and transactions in a package. Package transactions will be checked using package
     // feerate later.
     if (!bypass_limits && !args.m_package_feerates && !CheckFeeRate(ws.m_vsize, ws.m_modified_fees, state)) return false;
+
+    // Reject MRC v1 commitments whose (AID, SDP, R) triple is already indexed (or duplicated
+    // within the same tx) by mempool policy so users, wallets, and aggregators cannot silently
+    // burn COMMIT_BURN on a single-use triple that RescueDB::ApplyBlock would ignore.
+    if (rescue_params.IsRescueActive(next_block_height)) {
+        if (const node::RescueDB* rdb = m_active_chainstate.GetRescueDB()) {
+            std::set<std::tuple<uint256, uint256, uint256>> seen_triples;
+            for (const CTxOut& txout : tx.vout) {
+                uint256 aid, sdp, root;
+                if (rescue::ParseCommitmentOutput(txout, rescue_params.nRescueCommitBurn, aid, sdp, root)) {
+                    if (!seen_triples.emplace(aid, sdp, root).second ||
+                        rdb->HasCommitmentTriple(aid, sdp, root)) {
+                        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY,
+                                             "rescue-commitment-duplicate-triple",
+                                             "rescue commitment (AID, SDP, R) triple is already indexed and cannot be reused");
+                    }
+                }
+            }
+        }
+    }
+
+    // Emergency Rescue / Break-Glass mempool gate (WO-014 / MQ-38; ordered after
+    // standardness & feerate checks to prevent free DoS and peer-disconnect across
+    // height boundaries — WO-026 P0-L3 / P1-M3 / P1-M4 / P2-4).
+    if (rescue_params.IsBreakGlassActive(next_block_height)) {
+        node::RescueDB* rdb = m_active_chainstate.GetRescueDB();
+        auto lookup_active = [rdb, next_block_height, &rescue_params](
+                                 const uint256& aid,
+                                 std::optional<uint32_t> override_idx,
+                                 const rescue::CommitmentAuthFn& is_authentic) {
+            return rdb
+                ? rdb->LookupActiveCommitment(aid, next_block_height, rescue_params, override_idx, is_authentic)
+                : rescue::AidActiveLookupResult{};
+        };
+        auto get_prevout = [&](size_t idx) -> const CTxOut& {
+            return m_view.AccessCoin(tx.vin[idx].prevout).out;
+        };
+        size_t deriv_steps = 0;
+        std::string bg_reason, bg_dbg;
+        if (!rescue::ValidateBreakGlassTx(tx, get_prevout, next_block_height, rescue_params, lookup_active, /*newly_consumed=*/nullptr, deriv_steps, bg_reason, bg_dbg)) {
+            // Classify height/state-dependent rejects as non-punishing across tip boundaries,
+            // but penalize structural / secret-mismatch / derivation-cap failures as TX_CONSENSUS
+            // to prevent unpunished BIP32 derivation CPU DoS (M6).
+            TxValidationResult bg_result;
+            if (bg_reason == "bad-txns-rescue-commitment-immature" ||
+                bg_reason == "bad-txns-rescue-key-grace") {
+                bg_result = TxValidationResult::TX_PREMATURE_SPEND;
+            } else if (bg_reason == "bad-txns-rescue-no-commitment" ||
+                       bg_reason == "bad-txns-rescue-commitment-expired" ||
+                       bg_reason == "bad-txns-rescue-sdp-mismatch" ||
+                       bg_reason == "bad-txns-breakglass-output" ||
+                       bg_reason == "bad-txns-breakglass-rescue-required") {
+                bg_result = TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
+            } else {
+                bg_result = TxValidationResult::TX_CONSENSUS;
+            }
+            return state.Invalid(bg_result, bg_reason, bg_dbg);
+        }
+    } else if (rescue_params.IsBreakGlassMempoolCutoff(next_block_height)) {
+        // Pre-activation drain window [H_bg - L/10, H_bg): unconditionally refuse
+        // legacy spends so miners do not carry them across H_bg and early reveals
+        // cannot leak secrets pre-H_bg (P1-M3 / P2-4).
+        for (const CTxIn& txin : tx.vin) {
+            if (rescue::IsLegacyScriptRequiringRescue(m_view.AccessCoin(txin.prevout).out.scriptPubKey)) {
+                return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "breakglass-mempool-cutoff",
+                                     "legacy spends refused during pre-break-glass mempool drain window");
+            }
+        }
+    }
 
     ws.m_iters_conflicting = m_pool.GetIterSet(ws.m_conflicts);
 
@@ -1236,11 +1358,21 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    // Gate SCRIPT_VERIFY_WITNESS_V2 on H_pq activation (WO-026 P0-M1 / P0-M2):
+    // - Before H_pq: clear SCRIPT_VERIFY_WITNESS_V2 so DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM
+    //   rejects BOTH valid and invalid OP_2 <32B> spends as TX_NOT_STANDARD without running slh_verify().
+    // - At/after H_pq: enforce SCRIPT_VERIFY_WITNESS_V2 as mandatory (TX_CONSENSUS on invalid sig)
+    //   to prevent unpenalized multi-input SLH-DSA CPU DoS while v28.x never relays OP_2 spends.
+    const int next_block_height{m_active_chainstate.m_chain.Height() + 1};
+    const bool pq_active{m_active_chainstate.m_chainman.GetConsensus().IsPQWitnessActive(next_block_height)};
+    const unsigned int scriptVerifyFlags = pq_active
+        ? STANDARD_SCRIPT_VERIFY_FLAGS
+        : (STANDARD_SCRIPT_VERIFY_FLAGS & ~SCRIPT_VERIFY_WITNESS_V2);
+    const unsigned int extra_mandatory_flags = pq_active ? static_cast<unsigned int>(SCRIPT_VERIFY_WITNESS_V2) : 0U;
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
-    if (!CheckInputScripts(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata, GetValidationCache())) {
+    if (!CheckInputScriptsImpl(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata, GetValidationCache(), nullptr, extra_mandatory_flags)) {
         // SCRIPT_VERIFY_CLEANSTACK requires SCRIPT_VERIFY_WITNESS, so we
         // need to turn both off, and compare against just turning off CLEANSTACK
         // to see if the failure is specifically due to witness validation.
@@ -1977,6 +2109,187 @@ void Chainstate::InitCoinsDB(
             .obfuscate = true,
             .options = m_chainman.m_options.coins_db},
         m_chainman.m_options.coins_view);
+
+    fs::path rescue_db_name{"rescue"};
+    if (m_from_snapshot_blockhash) {
+        rescue_db_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+    }
+    m_rescue_db_cache_bytes = std::min<size_t>(cache_size_bytes, 2 << 20);
+    m_rescue_db_in_memory = in_memory;
+    m_rescue_db = std::make_unique<node::RescueDB>(
+        DBParams{
+            .path = m_chainman.m_options.datadir / rescue_db_name,
+            .cache_bytes = m_rescue_db_cache_bytes,
+            .memory_only = m_rescue_db_in_memory,
+            .wipe_data = should_wipe,
+            .obfuscate = true,
+            .options = m_chainman.m_options.coins_db});
+}
+
+void Chainstate::WipeRescueDB()
+{
+    AssertLockHeld(::cs_main);
+    m_rescue_db.reset();
+    fs::path rescue_db_name{"rescue"};
+    if (m_from_snapshot_blockhash) {
+        rescue_db_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+    }
+    m_rescue_db = std::make_unique<node::RescueDB>(
+        DBParams{
+            .path = m_chainman.m_options.datadir / rescue_db_name,
+            .cache_bytes = m_rescue_db_cache_bytes,
+            .memory_only = m_rescue_db_in_memory,
+            .wipe_data = true,
+            .obfuscate = true,
+            .options = m_chainman.m_options.coins_db});
+}
+
+int Chainstate::GetRescueIndexMinHeight() const
+{
+    AssertLockHeld(::cs_main);
+    int min_height = m_chainman.GetConsensus().nRescueHeight;
+    if (min_height <= 0) return 0;
+    if (m_from_snapshot_blockhash) {
+        if (const CBlockIndex* snap_base = m_blockman.LookupBlockIndex(*m_from_snapshot_blockhash)) {
+            min_height = std::max(min_height, snap_base->nHeight + 1);
+        }
+    }
+    return min_height;
+}
+
+bool Chainstate::SyncRescueDB()
+{
+    AssertLockHeld(::cs_main);
+    if (!m_rescue_db) return true;
+
+    const Consensus::Params& consensus = m_chainman.GetConsensus();
+    const CBlockIndex* tip = m_chain.Tip();
+    if (!tip || consensus.nRescueHeight <= 0) {
+        return true;
+    }
+
+    const int min_height = GetRescueIndexMinHeight();
+    uint256 rescue_best = m_rescue_db->GetBestBlock();
+    if (!rescue_best.IsNull() && m_rescue_db->GetSchemaVersion() != node::RescueDB::SCHEMA_VERSION) {
+        LogPrintf("SyncRescueDB(): rescue index schema version %u != expected %u; wiping and rebuilding from height %d\n",
+                  m_rescue_db->GetSchemaVersion(), node::RescueDB::SCHEMA_VERSION, min_height);
+        WipeRescueDB();
+        rescue_best = uint256{};
+    }
+    if (tip->nHeight < min_height && rescue_best.IsNull()) {
+        return true;
+    }
+    if (tip->nHeight >= min_height && rescue_best == tip->GetBlockHash()) {
+        return true;
+    }
+
+    // If rescue_best is ahead of blocks/index (unclean shutdown between ConnectTip
+    // and WriteBlockIndexDB), unwind unknown tip hashes via the prev_block_hash
+    // stored in each block's RescueBlockUndo record (WO-026 P0-H2 / P1-H1).
+    while (!rescue_best.IsNull() && m_blockman.LookupBlockIndex(rescue_best) == nullptr) {
+        auto undo_opt = m_rescue_db->ReadBlockUndo(rescue_best);
+        if (!undo_opt) {
+            LogPrintf("ERROR: SyncRescueDB(): unknown rescue best block %s with no undo record\n",
+                      rescue_best.GetHex());
+            return false;
+        }
+        const uint256 prev_hash = undo_opt->prev_block_hash;
+        if (!m_rescue_db->RevertBlock(rescue_best, prev_hash)) {
+            LogPrintf("ERROR: SyncRescueDB(): failed to unwind unindexed rescue block %s\n",
+                      rescue_best.GetHex());
+            return false;
+        }
+        rescue_best = prev_hash;
+    }
+
+    // If rescue_best is still ahead of (or on a different branch from) chainstate tip,
+    // rewind via stored undo down to the fork point (or min_height).
+    const CBlockIndex* start_index = nullptr;
+    if (!rescue_best.IsNull()) {
+        const CBlockIndex* p = m_blockman.LookupBlockIndex(rescue_best);
+        if (!p) {
+            LogPrintf("ERROR: SyncRescueDB(): unknown rescue best block %s\n", rescue_best.GetHex());
+            return false;
+        }
+        const CBlockIndex* fork = m_chain.FindFork(p);
+        while (p && p != fork && p->nHeight >= min_height) {
+            const uint256 prev_hash = (p->nHeight == min_height || !p->pprev)
+                ? uint256{}
+                : p->pprev->GetBlockHash();
+            if (!m_rescue_db->RevertBlock(p->GetBlockHash(), prev_hash)) {
+                LogPrintf("ERROR: SyncRescueDB(): failed to revert block %s (height %d)\n",
+                          p->GetBlockHash().GetHex(), p->nHeight);
+                return false;
+            }
+            p = p->pprev;
+        }
+        start_index = fork;
+    }
+
+    const int first_height = std::max(min_height, start_index ? start_index->nHeight + 1 : min_height);
+    if (first_height > tip->nHeight) {
+        if (tip->nHeight < min_height && !m_rescue_db->GetBestBlock().IsNull()) {
+            return m_rescue_db->SetBestBlock(uint256{});
+        }
+        return true;
+    }
+
+    LogPrintf("SyncRescueDB(): replaying rescue index blocks %d..%d\n", first_height, tip->nHeight);
+    for (int h = first_height; h <= tip->nHeight; ++h) {
+        const CBlockIndex* pindex = m_chain[h];
+        if (!pindex) return false;
+        CBlock block;
+        if (!m_blockman.ReadBlockFromDisk(block, *pindex)) {
+            LogPrintf("ERROR: SyncRescueDB(): failed to read block %d (%s) from disk\n",
+                      h, pindex->GetBlockHash().GetHex());
+            return false;
+        }
+        rescue::RescueBlockDelta delta;
+        if (consensus.IsBreakGlassActive(h) && block.vtx.size() > 1) {
+            CBlockUndo blockundo;
+            if (!m_blockman.UndoReadFromDisk(blockundo, *pindex) ||
+                blockundo.vtxundo.size() + 1 != block.vtx.size()) {
+                LogPrintf("ERROR: SyncRescueDB(): failed to read undo data for block %d (%s)\n",
+                          h, pindex->GetBlockHash().GetHex());
+                return false;
+            }
+            size_t derivation_steps = 0;
+            auto lookup_active = [this, h, &consensus](
+                                     const uint256& aid,
+                                     std::optional<uint32_t> override_idx,
+                                     const rescue::CommitmentAuthFn& is_authentic) {
+                return m_rescue_db->LookupActiveCommitment(aid, h, consensus, override_idx, is_authentic);
+            };
+            for (size_t i = 1; i < block.vtx.size(); ++i) {
+                const CTransaction& tx = *block.vtx[i];
+                const CTxUndo& txundo = blockundo.vtxundo[i - 1];
+                if (txundo.vprevout.size() != tx.vin.size()) {
+                    LogPrintf("ERROR: SyncRescueDB(): undo/input mismatch in block %d tx %zu\n", h, i);
+                    return false;
+                }
+                auto get_prevout = [&](size_t idx) -> const CTxOut& {
+                    return txundo.vprevout[idx].out;
+                };
+                std::string bg_reason, bg_dbg;
+                if (!rescue::ValidateBreakGlassTx(tx, get_prevout, h, consensus, lookup_active,
+                                                  &delta.newly_consumed, derivation_steps,
+                                                  bg_reason, bg_dbg)) {
+                    LogPrintf("ERROR: SyncRescueDB(): break-glass replay failed at height %d tx %s: %s (%s)\n",
+                              h, tx.GetHash().ToString(), bg_reason, bg_dbg);
+                    return false;
+                }
+            }
+        }
+        rescue::CollectBlockCommitments(block.vtx, h, consensus.nRescueCommitBurn, delta);
+        const uint256 prev_for_rescue = (h == min_height || !pindex->pprev)
+            ? uint256{}
+            : pindex->pprev->GetBlockHash();
+        if (!m_rescue_db->ApplyBlock(pindex->GetBlockHash(), prev_for_rescue, h, delta)) {
+            LogPrintf("ERROR: SyncRescueDB(): ApplyBlock failed at height %d\n", h);
+            return false;
+        }
+    }
+    return true;
 }
 
 void Chainstate::InitCoinsCache(size_t cache_size_bytes)
@@ -2132,11 +2445,12 @@ ValidationCache::ValidationCache(const size_t script_execution_cache_bytes, cons
  *
  * Non-static (and redeclared) in src/test/txvalidationcache_tests.cpp
  */
-bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
-                       const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
-                       bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
-                       ValidationCache& validation_cache,
-                       std::vector<CScriptCheck>* pvChecks)
+static bool CheckInputScriptsImpl(const CTransaction& tx, TxValidationState& state,
+                                  const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                                  bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                                  ValidationCache& validation_cache,
+                                  std::vector<CScriptCheck>* pvChecks,
+                                  unsigned int extra_mandatory_flags) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     if (tx.IsCoinBase()) return true;
 
@@ -2171,6 +2485,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     }
     assert(txdata.m_spent_outputs.size() == tx.vin.size());
 
+    const unsigned int non_mandatory_flags = STANDARD_NOT_MANDATORY_VERIFY_FLAGS & ~extra_mandatory_flags;
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
 
         // We very carefully only pass in things to CScriptCheck which
@@ -2184,7 +2499,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         if (pvChecks) {
             pvChecks->emplace_back(std::move(check));
         } else if (!check()) {
-            if (flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) {
+            if (flags & non_mandatory_flags) {
                 // Check whether the failure was caused by a
                 // non-mandatory script verification check, such as
                 // non-standard DER encodings or non-null dummy
@@ -2194,7 +2509,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                 // non-upgraded nodes by banning CONSENSUS-failing
                 // data providers.
                 CScriptCheck check2(txdata.m_spent_outputs[i], tx, validation_cache.m_signature_cache, i,
-                        flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS, cacheSigStore, &txdata);
+                        flags & ~non_mandatory_flags, cacheSigStore, &txdata);
                 if (check2())
                     return state.Invalid(TxValidationResult::TX_NOT_STANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
             }
@@ -2218,6 +2533,15 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     }
 
     return true;
+}
+
+bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
+                       const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                       bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                       ValidationCache& validation_cache,
+                       std::vector<CScriptCheck>* pvChecks)
+{
+    return CheckInputScriptsImpl(tx, state, inputs, flags, cacheSigStore, cacheFullScriptStore, txdata, validation_cache, pvChecks, /*extra_mandatory_flags=*/0);
 }
 
 bool FatalError(Notifications& notifications, BlockValidationState& state, const bilingual_str& message)
@@ -2285,15 +2609,16 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
     // Note: the blocks specified here are different than the ones used in ConnectBlock because DisconnectBlock
     // unwinds the blocks in reverse. As a result, the inconsistency is not discovered until the earlier
     // blocks with the duplicate coinbase transactions are disconnected.
-    bool fEnforceBIP30 = !((pindex->nHeight==91722 && pindex->GetBlockHash() == uint256{"00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e"}) ||
-                           (pindex->nHeight==91812 && pindex->GetBlockHash() == uint256{"00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f"}));
+    // Only exempt known historical overwritten coinbases (IsBIP30Unspendable); do not
+    // suppress undo mismatch detection for ordinary pre-BIP34 coinbases (L2).
+    const bool is_bip30_unspendable_height = IsBIP30Unspendable(*pindex);
 
     // undo transactions in reverse order
     for (int i = block.vtx.size() - 1; i >= 0; i--) {
         const CTransaction &tx = *(block.vtx[i]);
         Txid hash = tx.GetHash();
         bool is_coinbase = tx.IsCoinBase();
-        bool is_bip30_exception = (is_coinbase && !fEnforceBIP30);
+        bool is_bip30_exception = (is_coinbase && is_bip30_unspendable_height);
 
         // Check that all outputs are available and match the outputs in the block itself
         // exactly.
@@ -2398,6 +2723,12 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // Enable post-quantum witness v2 (P2WPQH) consensus verification once
+    // nPQWitnessActivationHeight is reached (independent of ABWL, MQ-12).
+    if (consensusparams.IsPQWitnessActive(block_index.nHeight)) {
+        flags |= SCRIPT_VERIFY_WITNESS_V2;
+    }
+
     return flags;
 }
 
@@ -2406,7 +2737,8 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck)
+                               CCoinsViewCache& view, bool fJustCheck,
+                               rescue::RescueBlockDelta* rescue_delta_out)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
@@ -2504,9 +2836,23 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // Now that the whole chain is irreversibly beyond that time it is applied to all blocks except the
     // two in the chain that violate it. This prevents exploiting the issue against nodes during their
     // initial block download.
-    bool fEnforceBIP30 = !IsBIP30Repeat(*pindex);
-    // FIXME: Enable strict check after appropriate fork.
-    fEnforceBIP30 = false;
+    // Enforce exact dynamic ABWL limit in ConnectBlock as well so out-of-order block
+    // delivery or TestBlockValidity can never bypass the parent's true ABWL state (P0-H3).
+    {
+        const int64_t nMaxBlockWeight = GetAdaptiveBlockWeightLimit(pindex->pprev, params.GetConsensus());
+        if (GetBlockWeight(block) > nMaxBlockWeight) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight",
+                                 strprintf("%s : weight limit failed (limit=%d)", __func__, nMaxBlockWeight));
+        }
+    }
+
+    // Enforce BIP30 starting at BIP34 / H_pq activation (WO-010 / WO-026 P0-HIGH-1),
+    // preventing any pre-activation consensus split against v28.x (where BIP30 was off).
+    // Do NOT apply Bitcoin Core's post-BIP34 skip optimization: mainnet block 943,235
+    // (6efb64e6...f36f) starts with CScriptNum 4,221,735 (0x03276b40). See
+    // doc/bip30-bip34-scan-2026-12.md (0 duplicate txids across 0..3,602,189).
+    bool fEnforceBIP30 = DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_HEIGHTINCB) &&
+                         !IsBIP30Repeat(*pindex);
 
     assert(pindex->pprev);
 
@@ -2547,6 +2893,25 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     CCheckQueueControl<CScriptCheck> control(fScriptChecks && parallel_script_checks ? &m_chainman.GetCheckQueue() : nullptr);
     std::vector<PrecomputedTransactionData> txsdata(block.vtx.size());
 
+    const Consensus::Params& consensus_params = m_chainman.GetConsensus();
+    const bool breakglass_active = consensus_params.IsBreakGlassActive(pindex->nHeight);
+    rescue::RescueBlockDelta rescue_delta;
+    size_t rescue_derivation_steps = 0;
+    std::map<std::pair<uint256, std::optional<uint32_t>>, rescue::AidActiveLookupResult> block_rescue_cache;
+    auto rescue_lookup = [this, h = pindex->nHeight, &consensus_params, &block_rescue_cache](
+                             const uint256& aid,
+                             std::optional<uint32_t> override_idx,
+                             const rescue::CommitmentAuthFn& is_authentic) -> rescue::AidActiveLookupResult {
+        auto key = std::make_pair(aid, override_idx);
+        if (auto it = block_rescue_cache.find(key); it != block_rescue_cache.end()) {
+            return it->second;
+        }
+        rescue::AidActiveLookupResult res = m_rescue_db
+            ? m_rescue_db->LookupActiveCommitment(aid, h, consensus_params, override_idx, is_authentic)
+            : rescue::AidActiveLookupResult{};
+        return block_rescue_cache.emplace(std::move(key), std::move(res)).first->second;
+    };
+
     std::vector<int> prevheights;
     CAmount nFees = 0;
     int nInputs = 0;
@@ -2557,6 +2922,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         const CTransaction &tx = *(block.vtx[i]);
 
         nInputs += tx.vin.size();
+
+        if (breakglass_active && tx.IsCoinBase()) {
+            std::string bg_reason, bg_dbg;
+            auto dummy_prev = [](size_t) -> const CTxOut& {
+                static const CTxOut empty;
+                return empty;
+            };
+            if (!rescue::ValidateBreakGlassTx(tx, dummy_prev, pindex->nHeight, consensus_params, rescue_lookup, /*newly_consumed=*/nullptr, rescue_derivation_steps, bg_reason, bg_dbg)) {
+                LogPrintf("ERROR: %s: break-glass coinbase check failed: %s (%s)\n", __func__, bg_reason, bg_dbg);
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, bg_reason, bg_dbg);
+            }
+        }
 
         if (!tx.IsCoinBase())
         {
@@ -2586,6 +2963,19 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             if (!SequenceLocks(tx, nLockTimeFlags, prevheights, *pindex)) {
                 LogPrintf("ERROR: %s: contains a non-BIP68-final transaction\n", __func__);
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal");
+            }
+
+            // Break-glass rules B1/B2 and MRR v1 rescue reveal verification (WO-014 / MQ-36..38).
+            // Normal input script checks below remain active so break-glass stays a pure soft fork.
+            if (breakglass_active) {
+                std::string bg_reason, bg_dbg;
+                auto get_prevout = [&](size_t idx) -> const CTxOut& {
+                    return view.AccessCoin(tx.vin[idx].prevout).out;
+                };
+                if (!rescue::ValidateBreakGlassTx(tx, get_prevout, pindex->nHeight, consensus_params, rescue_lookup, &rescue_delta.newly_consumed, rescue_derivation_steps, bg_reason, bg_dbg)) {
+                    LogPrintf("ERROR: %s: break-glass tx %s rejected: %s (%s)\n", __func__, tx.GetHash().ToString(), bg_reason, bg_dbg);
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, bg_reason, bg_dbg);
+                }
             }
         }
 
@@ -2652,6 +3042,11 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     if (!m_blockman.WriteUndoDataForBlock(blockundo, state, *pindex)) {
         return false;
+    }
+
+    if (rescue_delta_out && consensus_params.IsRescueActive(pindex->nHeight)) {
+        rescue::CollectBlockCommitments(block.vtx, pindex->nHeight, consensus_params.nRescueCommitBurn, rescue_delta);
+        *rescue_delta_out = std::move(rescue_delta);
     }
 
     const auto time_5{SteadyClock::now()};
@@ -2824,8 +3219,11 @@ bool Chainstate::FlushStateToDisk(
                     return FatalError(m_chainman.GetNotifications(), state, _("Failed to write to block index database."));
                 }
             }
-            // Finally remove any pruned files
+            // Ensure RescueDB WAL is synced to disk before unlinking any pruned block files (P1-H2).
             if (fFlushForPrune) {
+                if (m_rescue_db && !m_rescue_db->Sync()) {
+                    return FatalError(m_chainman.GetNotifications(), state, _("Failed to sync emergency rescue index before pruning."));
+                }
                 LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCH);
 
                 m_blockman.UnlinkPrunedFiles(setFilesToPrune);
@@ -2993,6 +3391,17 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         }
         bool flushed = view.Flush();
         assert(flushed);
+        // Revert Emergency Rescue commitment index ONLY on real tip disconnects
+        // (not inside read-only VerifyDB temporary-cache checks).
+        const int min_rescue_h = GetRescueIndexMinHeight();
+        if (m_rescue_db && min_rescue_h > 0 && pindexDelete->nHeight >= min_rescue_h) {
+            const uint256 prev_for_rescue = (pindexDelete->nHeight == min_rescue_h || !pindexDelete->pprev)
+                ? uint256{}
+                : pindexDelete->pprev->GetBlockHash();
+            if (!m_rescue_db->RevertBlock(pindexDelete->GetBlockHash(), prev_for_rescue)) {
+                return FatalError(m_chainman.GetNotifications(), state, _("Failed to revert emergency rescue index."));
+            }
+        }
     }
     LogPrint(BCLog::BENCH, "- Disconnect block: %.2fms\n",
              Ticks<MillisecondsDouble>(SteadyClock::now() - time_start));
@@ -3107,7 +3516,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
              Ticks<MillisecondsDouble>(time_2 - time_1));
     {
         CCoinsViewCache view(&CoinsTip());
-        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view);
+        rescue::RescueBlockDelta rdelta;
+        const Consensus::Params& rescue_cp = m_chainman.GetConsensus();
+        const bool update_rescue_db = m_rescue_db && rescue_cp.IsRescueActive(pindexNew->nHeight);
+        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, /*fJustCheck=*/false,
+                               update_rescue_db ? &rdelta : nullptr);
         if (m_chainman.m_options.signals) {
             m_chainman.m_options.signals->BlockChecked(blockConnecting, state);
         }
@@ -3126,6 +3539,18 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
         bool flushed = view.Flush();
         assert(flushed);
+        // Persist Emergency Rescue commitment index ONLY on real tip connects
+        // (isolated from TestBlockValidity and read-only VerifyDB checks),
+        // applying the exact validated delta produced by ConnectBlock().
+        const int min_rescue_h = GetRescueIndexMinHeight();
+        if (update_rescue_db && min_rescue_h > 0 && pindexNew->nHeight >= min_rescue_h) {
+            const uint256 prev_for_rescue = (pindexNew->nHeight == min_rescue_h || !pindexNew->pprev)
+                ? uint256{}
+                : pindexNew->pprev->GetBlockHash();
+            if (!m_rescue_db->ApplyBlock(pindexNew->GetBlockHash(), prev_for_rescue, pindexNew->nHeight, rdelta)) {
+                return FatalError(m_chainman.GetNotifications(), state, _("Failed to write emergency rescue index."));
+            }
+        }
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;
@@ -3147,6 +3572,64 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     if (m_mempool) {
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight);
         disconnectpool.removeForBlock(blockConnecting.vtx);
+        // While break-glass is active for the next block, evict stale transactions
+        // that violate B1/B2 (all mempool txs at H_bg entry, and MRR/legacy reveals
+        // whose commitment expired or was consumed on subsequent blocks — P1-H5).
+        const Consensus::Params& cp = m_chainman.GetConsensus();
+        const int next_h = pindexNew->nHeight + 1;
+        if (cp.IsBreakGlassActive(next_h)) {
+            AssertLockHeld(m_mempool->cs);
+            const bool entering_breakglass = (next_h == cp.nBreakGlassHeight);
+            CCoinsViewMemPool view_mempool(&CoinsTip(), *m_mempool);
+            std::vector<CTransactionRef> to_remove;
+            auto lookup_active = [this, next_h, &cp](
+                                     const uint256& aid,
+                                     std::optional<uint32_t> override_idx,
+                                     const rescue::CommitmentAuthFn& is_authentic) {
+                return m_rescue_db
+                    ? m_rescue_db->LookupActiveCommitment(aid, next_h, cp, override_idx, is_authentic)
+                    : rescue::AidActiveLookupResult{};
+            };
+            for (const auto& entry : m_mempool->mapTx) {
+                const CTransaction& mtx = entry.GetTx();
+                if (!entering_breakglass) {
+                    const bool has_mrr = std::any_of(mtx.vout.begin(), mtx.vout.end(), [](const CTxOut& o) {
+                        return rescue::IsRevealScript(o.scriptPubKey);
+                    });
+                    if (!has_mrr) continue;
+                }
+                bool missing_coin = false;
+                std::vector<CTxOut> prevs;
+                prevs.reserve(mtx.vin.size());
+                for (const CTxIn& in : mtx.vin) {
+                    Coin coin;
+                    if (!view_mempool.GetCoin(in.prevout, coin)) {
+                        missing_coin = true;
+                        break;
+                    }
+                    prevs.push_back(std::move(coin.out));
+                }
+                if (missing_coin) {
+                    to_remove.push_back(entry.GetSharedTx());
+                    continue;
+                }
+                size_t steps = 0;
+                std::string rsn, dbg;
+                // Skip redundant BIP32/key re-derivation on already-admitted MRR mempool txs (M6);
+                // commitment maturity/expiry/consumption/SDP checks run in amortized O(log N) per AID
+                // using RescueDB's per-AID authentic-index cache.
+                if (!rescue::ValidateBreakGlassTx(
+                        mtx,
+                        [&](size_t idx) -> const CTxOut& { return prevs[idx]; },
+                        next_h, cp, lookup_active, /*newly_consumed=*/nullptr, steps, rsn, dbg,
+                        /*skip_secret_verification=*/!entering_breakglass)) {
+                    to_remove.push_back(entry.GetSharedTx());
+                }
+            }
+            for (const auto& rtx : to_remove) {
+                m_mempool->removeRecursive(*rtx, MemPoolRemovalReason::REORG);
+            }
+        }
     }
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
@@ -3790,6 +4273,18 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
 {
     AssertLockHeld(cs_main);
     pindexNew->nTx = block.vtx.size();
+
+    // Record this block's weight on ABWL-active heights so out-of-order blocks persist
+    // their weight across restarts (M9) while non-ABWL chains (mainnet) write no ABWL
+    // state records. Exact weight enforcement and epsilon/beta updates run strictly in
+    // parent-to-child order inside the unlinking BFS below (P0-H3).
+    {
+        const auto& abwl_params = GetConsensus();
+        if (abwl_params.nABWLActivationHeight > 0 && pindexNew->nHeight >= abwl_params.nABWLActivationHeight) {
+            pindexNew->nBlockWeight = GetBlockWeight(block);
+        }
+    }
+
     // Typically m_chain_tx_count will be 0 at this point, but it can be nonzero if this
     // is a pruned block which is being downloaded again, or if this is an
     // assumeutxo snapshot block which has a hardcoded m_chain_tx_count value from the
@@ -3830,6 +4325,47 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
                    pindex->nHeight, pindex->m_chain_tx_count, prev_tx_sum(*pindex), PACKAGE_NAME, FormatFullVersion(), PACKAGE_BUGREPORT);
             }
             pindex->m_chain_tx_count = prev_tx_sum(*pindex);
+            // Compute and validate ABWL state now that pindex->pprev is guaranteed linked.
+            {
+                const auto& abwl_params = GetConsensus();
+                if (abwl_params.nABWLActivationHeight > 0 && pindex->nHeight >= abwl_params.nABWLActivationHeight) {
+                    const int64_t abwl_limit = GetAdaptiveBlockWeightLimit(pindex->pprev, abwl_params);
+                    if (pindex->nBlockWeight > abwl_limit) {
+                        LogPrintf("ERROR: ReceivedBlockTransactions(): block %d (%s) weight %lld exceeds ABWL limit %lld\n",
+                                  pindex->nHeight, pindex->GetBlockHash().ToString(), pindex->nBlockWeight, abwl_limit);
+                        pindex->nStatus |= BLOCK_FAILED_VALID;
+                        m_blockman.m_dirty_blockindex.insert(pindex);
+                        std::deque<CBlockIndex*> bad_q;
+                        bad_q.push_back(pindex);
+                        while (!bad_q.empty()) {
+                            CBlockIndex* bad = bad_q.front();
+                            bad_q.pop_front();
+                            auto bad_range = m_blockman.m_blocks_unlinked.equal_range(bad);
+                            while (bad_range.first != bad_range.second) {
+                                CBlockIndex* child = bad_range.first->second;
+                                child->nStatus |= BLOCK_FAILED_CHILD;
+                                m_blockman.m_dirty_blockindex.insert(child);
+                                bad_q.push_back(child);
+                                bad_range.first = m_blockman.m_blocks_unlinked.erase(bad_range.first);
+                            }
+                        }
+                        continue;
+                    }
+                    if (pindex->nHeight == abwl_params.nABWLActivationHeight) {
+                        const ABWLState init = GetInitialABWLState();
+                        pindex->nABWL_epsilon = init.epsilon;
+                        pindex->nABWL_beta = init.beta;
+                    } else if (pindex->pprev) {
+                        const ABWLState next = ComputeNextABWLState(
+                            pindex->pprev->nABWL_epsilon,
+                            pindex->pprev->nABWL_beta,
+                            pindex->pprev->nBlockWeight);
+                        pindex->nABWL_epsilon = next.epsilon;
+                        pindex->nABWL_beta = next.beta;
+                    }
+                    m_blockman.m_dirty_blockindex.insert(pindex);
+                }
+            }
             pindex->nSequenceId = nBlockSequenceId++;
             for (Chainstate *c : GetAll()) {
                 c->TryAddBlockIndexCandidate(pindex);
@@ -3851,8 +4387,9 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
 
 static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
 {
-    // Check proof of work matches claimed amount
-    if (fCheckPOW && !CheckProofOfWork(block, consensusParams))
+    // Check proof of work matches claimed amount. A RandomX header's key can
+    // depend on its height, so ContextualCheckBlockHeader() checks it instead.
+    if (fCheckPOW && !consensusParams.fPowUseRandomX && !CheckProofOfWork(block, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
 
     return true;
@@ -3967,8 +4504,9 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
     // Note that witness malleability is checked in ContextualCheckBlock, so no
     // checks that use witness data may be performed here.
 
-    // Size limits
-    if (block.vtx.empty() || block.vtx.size() * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT || ::GetSerializeSize(TX_NO_WITNESS(block)) * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT)
+    // Size limits (context-free fast-reject against this chain's absolute ceiling)
+    const uint64_t max_block_weight{static_cast<uint64_t>(GetContextFreeMaxBlockWeight(consensusParams))};
+    if (block.vtx.empty() || block.vtx.size() * WITNESS_SCALE_FACTOR > max_block_weight || ::GetSerializeSize(TX_NO_WITNESS(block)) * WITNESS_SCALE_FACTOR > max_block_weight)
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length", "size limits failed");
 
     // First transaction must be coinbase, the rest must not be
@@ -4045,6 +4583,15 @@ std::vector<unsigned char> ChainstateManager::GenerateCoinbaseCommitment(CBlock&
 
 bool HasValidProofOfWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams)
 {
+    // A RandomX header's key can depend on its height, which isn't known here.
+    // Still reject out-of-range/malformed compact targets immediately; full
+    // RandomX proof-of-work is verified against height-bound keys before
+    // crossing the anti-DoS work gate (TryLowWorkHeadersSync, M8), during
+    // presync, and in ContextualCheckBlockHeader().
+    if (consensusParams.fPowUseRandomX) {
+        return std::all_of(headers.cbegin(), headers.cend(),
+                [&](const auto& header) { return IsValidCompactTarget(header.nBits, consensusParams); });
+    }
     return std::all_of(headers.cbegin(), headers.cend(),
             [&](const auto& header) { return CheckProofOfWork(header, consensusParams);});
 }
@@ -4099,7 +4646,7 @@ arith_uint256 CalculateClaimedHeadersWork(const std::vector<CBlockHeader>& heade
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, BlockManager& blockman, const ChainstateManager& chainman, const CBlockIndex* pindexPrev) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, BlockManager& blockman, const ChainstateManager& chainman, const CBlockIndex* pindexPrev, bool check_pow = true) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     AssertLockHeld(::cs_main);
     assert(pindexPrev != nullptr);
@@ -4112,12 +4659,13 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
                              "late-legacy-block",
                              "legacy block after auxpow start");
 
-    // Check proof of work (handle incorrect units for DGW)
-    if (nHeight <= 126000) {
+    // Check cheap difficulty target, checkpoints, and timestamps BEFORE expensive
+    // RandomX PoW cache init/hashing under cs_main (WO-026 P2-1).
+    if (nHeight <= 126000 && !consensusParams.IsRandomXKeyBound(nHeight)) {
         unsigned int nBitsNext = GetNextWorkRequired(pindexPrev, &block, consensusParams);
         double n1 = ConvertBitsToDouble(block.nBits);
         double n2 = ConvertBitsToDouble(nBitsNext);
-        if (abs(n1-n2) > n1*0.5) {
+        if (std::fabs(n1 - n2) > n1 * 0.5) {
             return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", "incorrect proof of work");
         }
     } else {
@@ -4158,6 +4706,45 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
         return state.Invalid(BlockValidationResult::BLOCK_TIME_FUTURE, "time-too-new", "block timestamp too far in the future");
     }
 
+    // RandomX proof of work (doc/quantum-randomx-key-binding-v1.md). From the
+    // key binding height the key is an earlier block of this chain and merged
+    // mining is invalid; before it, the key comes from the hashed header.
+    // Distinguish local RandomX allocation/init failure (state.Error, no peer
+    // misbehaviour, L9) from invalid PoW (BLOCK_INVALID_HEADER).
+    if (consensusParams.fPowUseRandomX && check_pow) {
+        if (!IsValidCompactTarget(block.nBits, consensusParams)) {
+            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed (invalid target)");
+        }
+        if (consensusParams.IsRandomXKeyBound(nHeight)) {
+            if (block.IsAuxpow() || block.auxpow) {
+                return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "auxpow-randomx", "merged mining is not allowed with RandomX key binding");
+            }
+            if (!block.IsLegacy() && consensusParams.fStrictChainId && block.GetChainId() != consensusParams.nAuxpowChainId) {
+                return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-chain-id", "block does not have our chain ID");
+            }
+            const auto pow_hash = GetRandomXHash(block, GetRandomXSeedKey(*pindexPrev, consensusParams));
+            if (!pow_hash) {
+                LogError("ContextualCheckBlockHeader(): local RandomX hash evaluation failed at height %d\n", nHeight);
+                return state.Error("randomx-eval-failed");
+            }
+            if (!CheckProofOfWork(*pow_hash, block.nBits, consensusParams)) {
+                return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
+            }
+        } else {
+            const CPureBlockHeader& pow_header = block.IsAuxpow() && block.auxpow
+                ? static_cast<const CPureBlockHeader&>(block.auxpow->getParentBlock())
+                : static_cast<const CPureBlockHeader&>(block);
+            const auto pow_hash = GetProofOfWorkHash(pow_header, consensusParams);
+            if (!pow_hash) {
+                LogError("ContextualCheckBlockHeader(): local RandomX hash evaluation failed at height %d\n", nHeight);
+                return state.Error("randomx-eval-failed");
+            }
+            if (!CheckProofOfWork(block, consensusParams)) {
+                return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
+            }
+        }
+    }
+
     return true;
 }
 
@@ -4189,15 +4776,15 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         }
     }
 
-    //  // Enforce rule that the coinbase starts with serialized block height
-    // if (DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_HEIGHTINCB))
-    // {
-    //     CScript expect = CScript() << nHeight;
-    //     if (block.vtx[0]->vin[0].scriptSig.size() < expect.size() ||
-    //         !std::equal(expect.begin(), expect.end(), block.vtx[0]->vin[0].scriptSig.begin())) {
-    //         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-height", "block height mismatch in coinbase");
-    //     }
-    // }
+    // Enforce rule that the coinbase starts with serialized block height (BIP34, WO-010 / MQ-53)
+    if (DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_HEIGHTINCB))
+    {
+        CScript expect = CScript() << nHeight;
+        if (block.vtx[0]->vin[0].scriptSig.size() < expect.size() ||
+            !std::equal(expect.begin(), expect.end(), block.vtx[0]->vin[0].scriptSig.begin())) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-height", "block height mismatch in coinbase");
+        }
+    }
 
     // Validation for witness commitments.
     // * We compute the witness hash (which is the hash including witnesses) of all the block's transactions, except the
@@ -4217,8 +4804,17 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // large by filling up the coinbase witness, which doesn't change
     // the block hash, so we couldn't mark the block as permanently
     // failed).
-    if (GetBlockWeight(block) > MAX_BLOCK_WEIGHT) {
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", strprintf("%s : weight limit failed", __func__));
+    const Consensus::Params& abwl_consensus = chainman.GetConsensus();
+    const bool abwl_parent_ready =
+        abwl_consensus.nABWLActivationHeight == 0 ||
+        !pindexPrev ||
+        pindexPrev->nHeight + 1 <= abwl_consensus.nABWLActivationHeight ||
+        pindexPrev->HaveNumChainTxs();
+    const int64_t nMaxBlockWeight = abwl_parent_ready
+        ? GetAdaptiveBlockWeightLimit(pindexPrev, abwl_consensus)
+        : GetContextFreeMaxBlockWeight(abwl_consensus);
+    if (GetBlockWeight(block) > nMaxBlockWeight) {
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", strprintf("%s : weight limit failed (limit=%d)", __func__, nMaxBlockWeight));
     }
 
     return true;
@@ -4574,7 +5170,7 @@ bool TestBlockValidity(BlockValidationState& state,
     indexDummy.phashBlock = &block_hash;
 
     // NOTE: CheckBlockHeader is called by CheckBlock
-    if (!ContextualCheckBlockHeader(block, state, chainstate.m_blockman, chainstate.m_chainman, pindexPrev)) {
+    if (!ContextualCheckBlockHeader(block, state, chainstate.m_blockman, chainstate.m_chainman, pindexPrev, fCheckPOW)) {
         LogError("%s: Consensus::ContextualCheckBlockHeader: %s\n", __func__, state.ToString());
         return false;
     }
@@ -5647,6 +6243,10 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
             return util::Error{Untranslated("A forked headers-chain with more work than the chain with the snapshot base block header exists. Please proceed to sync without AssumeUtxo.")};
         }
 
+        if (m_options.chainparams.GetConsensus().nBreakGlassHeight > 0) {
+            return util::Error{Untranslated("Can't activate a UTXO snapshot while emergency break-glass rescue is configured")};
+        }
+
         auto mempool{m_active_chainstate->GetMempool()};
         if (mempool && mempool->size() > 0) {
             return util::Error{Untranslated("Can't activate a snapshot when mempool not empty")};
@@ -5691,6 +6291,13 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
 
     {
         LOCK(::cs_main);
+        // Ensure any leftover rescue_snapshot directory from an earlier failed load is wiped (P1-M2).
+        if (!in_memory) {
+            fs::path rescue_snap_name{"rescue"};
+            rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+            std::error_code rescue_ec;
+            fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
+        }
         snapshot_chainstate->InitCoinsDB(
             static_cast<size_t>(current_coinsdb_cache_size * SNAPSHOT_CACHE_PERC),
             in_memory, false, "chainstate");
@@ -5708,6 +6315,10 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
             // DestroyDB() (in DeleteCoinsDBFromDisk()) will fail. See `leveldb::~DBImpl()`.
             // Destructing the chainstate (and so resetting the coinsviews object) does this.
             snapshot_chainstate.reset();
+            fs::path rescue_snap_name{"rescue"};
+            rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+            std::error_code rescue_ec;
+            fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
             bool removed = DeleteCoinsDBFromDisk(*snapshot_datadir, /*is_snapshot=*/true);
             if (!removed) {
                 GetNotifications().fatalError(strprintf(_("Failed to remove snapshot chainstate dir (%s). "
@@ -6253,14 +6864,16 @@ Chainstate& ChainstateManager::ActivateExistingSnapshot(uint256 base_blockhash)
 
 bool IsBIP30Repeat(const CBlockIndex& block_index)
 {
-    return (block_index.nHeight==91842 && block_index.GetBlockHash() == uint256{"00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec"}) ||
-           (block_index.nHeight==91880 && block_index.GetBlockHash() == uint256{"00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721"});
+    // Mainnet scan through height 3,602,189 found zero duplicate txids
+    // (doc/bip30-bip34-scan-2026-12.md). Bitcoin's blocks 91842/91880 do not apply.
+    return false;
 }
 
 bool IsBIP30Unspendable(const CBlockIndex& block_index)
 {
-    return (block_index.nHeight==91722 && block_index.GetBlockHash() == uint256{"00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e"}) ||
-           (block_index.nHeight==91812 && block_index.GetBlockHash() == uint256{"00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f"});
+    // Mainnet scan through height 3,602,189 found zero duplicate txids
+    // (doc/bip30-bip34-scan-2026-12.md). Bitcoin's blocks 91722/91812 do not apply.
+    return false;
 }
 
 static fs::path GetSnapshotCoinsDBPath(Chainstate& cs) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
@@ -6278,8 +6891,23 @@ util::Result<void> Chainstate::InvalidateCoinsDBOnDisk()
 {
     fs::path snapshot_datadir = GetSnapshotCoinsDBPath(*this);
 
-    // Coins views no longer usable.
+    // Coins views and snapshot rescue DB no longer usable (P1-M2).
     m_coins_views.reset();
+    m_rescue_db.reset();
+    {
+        fs::path rescue_snap_name{"rescue"};
+        rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+        const fs::path rescue_snap_dir = m_chainman.m_options.datadir / rescue_snap_name;
+        std::error_code rescue_ec;
+        if (std::filesystem::exists(rescue_snap_dir, rescue_ec)) {
+            const fs::path rescue_invalid_dir = rescue_snap_dir + "_INVALID";
+            fs::remove_all(rescue_invalid_dir, rescue_ec);
+            fs::rename(rescue_snap_dir, rescue_invalid_dir, rescue_ec);
+            if (rescue_ec) {
+                fs::remove_all(rescue_snap_dir, rescue_ec);
+            }
+        }
+    }
 
     auto invalid_path = snapshot_datadir + "_INVALID";
     std::string dbpath = fs::PathToString(snapshot_datadir);
@@ -6322,6 +6950,10 @@ bool ChainstateManager::DeleteSnapshotChainstate()
     m_active_chainstate = m_ibd_chainstate.get();
     m_active_chainstate->m_mempool = m_snapshot_chainstate->m_mempool;
     m_snapshot_chainstate.reset();
+    fs::path rescue_snap_name{"rescue"};
+    rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+    std::error_code rescue_ec;
+    fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
     return true;
 }
 
@@ -6430,6 +7062,13 @@ bool ChainstateManager::ValidatedSnapshotCleanup()
         LogPrintf("[snapshot] deleted background chainstate directory (%s)\n",
                   fs::PathToString(ibd_chainstate_path));
     }
+    // Keep datadir/rescue (verified by background IBD through snapshot base) so the
+    // subsequent SyncRescueDB() replays only post-snapshot blocks onto it; drop the
+    // temporary snapshot-only rescue_snapshot directory.
+    fs::path rescue_snap_name{"rescue"};
+    rescue_snap_name += node::SNAPSHOT_CHAINSTATE_SUFFIX;
+    std::error_code rescue_ec;
+    fs::remove_all(m_options.datadir / rescue_snap_name, rescue_ec);
     return true;
 }
 
@@ -6447,6 +7086,14 @@ std::pair<int, int> ChainstateManager::GetPruneRange(const Chainstate& chainstat
         return {0, 0};
     }
     int prune_start{0};
+
+    // When Emergency Rescue indexing is configured on a snapshot chainstate, defer
+    // pruning post-snapshot blocks both during background IBD AND after snapshot
+    // promotion until the next startup replays them onto datadir/rescue (P1-H2 / L4).
+    if (m_snapshot_chainstate.get() == &chainstate &&
+        m_options.chainparams.GetConsensus().nRescueHeight > 0) {
+        return {0, 0};
+    }
 
     if (this->GetAll().size() > 1 && m_snapshot_chainstate.get() == &chainstate) {
         // Leave the blocks in the background IBD chain alone if we're pruning

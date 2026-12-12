@@ -64,6 +64,8 @@ if ENABLE_ARM_SHANI
 LIBBITCOIN_CRYPTO_ARM_SHANI = crypto/libmarscoin_crypto_arm_shani.la
 LIBBITCOIN_CRYPTO += $(LIBBITCOIN_CRYPTO_ARM_SHANI)
 endif
+LIBBITCOIN_CRYPTO_SLHDSA = crypto/libmarscoin_crypto_slhdsa.la
+LIBBITCOIN_CRYPTO += $(LIBBITCOIN_CRYPTO_SLHDSA)
 noinst_LTLIBRARIES += $(LIBBITCOIN_CRYPTO)
 
 $(LIBSECP256K1): $(wildcard secp256k1/src/*.h) $(wildcard secp256k1/src/*.c) $(wildcard secp256k1/include/*)
@@ -152,11 +154,15 @@ BITCOIN_CORE_H = \
   common/signmessage.h \
   common/system.h \
   compressor.h \
+  consensus/blockweight.h \
   consensus/consensus.h \
+  consensus/rescue.h \
   consensus/tx_check.h \
   consensus/tx_verify.h \
   core_io.h \
   core_memusage.h \
+  crypto/pq_hd.h \
+  crypto/pq_sphincs.h \
   cuckoocache.h \
   dbwrapper.h \
   deploymentinfo.h \
@@ -217,6 +223,7 @@ BITCOIN_CORE_H = \
   node/abort.h \
   node/blockmanager_args.h \
   node/blockstorage.h \
+  node/rescue_db.h \
   node/caches.h \
   node/chainstate.h \
   node/chainstatemanager_args.h \
@@ -358,6 +365,7 @@ BITCOIN_CORE_H = \
   wallet/fees.h \
   wallet/load.h \
   wallet/migrate.h \
+  wallet/quantum_migration.h \
   wallet/receive.h \
   wallet/rpc/util.h \
   wallet/rpc/wallet.h \
@@ -443,6 +451,7 @@ libmarscoin_node_a_SOURCES = \
   node/minisketchwrapper.cpp \
   node/peerman_args.cpp \
   node/psbt.cpp \
+  node/rescue_db.cpp \
   node/timeoffsets.cpp \
   node/transaction.cpp \
   node/txreconciliation.cpp \
@@ -519,6 +528,7 @@ libmarscoin_wallet_a_SOURCES = \
   wallet/interfaces.cpp \
   wallet/load.cpp \
   wallet/migrate.cpp \
+  wallet/quantum_migration.cpp \
   wallet/receive.cpp \
   wallet/rpc/auxpow.cpp \
   rpc/auxpow_miner.cpp \
@@ -530,6 +540,7 @@ libmarscoin_wallet_a_SOURCES = \
   wallet/rpc/signmessage.cpp \
   wallet/rpc/transactions.cpp \
   wallet/rpc/util.cpp \
+  wallet/rpc/rescue.cpp \
   wallet/rpc/wallet.cpp \
   wallet/scriptpubkeyman.cpp \
   wallet/spend.cpp \
@@ -642,6 +653,25 @@ crypto_libmarscoin_crypto_arm_shani_la_CPPFLAGS = $(AM_CPPFLAGS)
 crypto_libmarscoin_crypto_arm_shani_la_CXXFLAGS += $(ARM_SHANI_CXXFLAGS)
 crypto_libmarscoin_crypto_arm_shani_la_CPPFLAGS += -DENABLE_ARM_SHANI
 crypto_libmarscoin_crypto_arm_shani_la_SOURCES = crypto/sha256_arm_shani.cpp
+
+# FIPS 205 SLH-DSA (vendored slhdsa-c, see crypto/slhdsa/README.md), used for
+# P2WPQH signatures. Always built.
+crypto_libmarscoin_crypto_slhdsa_la_LDFLAGS = $(AM_LDFLAGS) -static
+crypto_libmarscoin_crypto_slhdsa_la_CFLAGS = -O2 $(PIE_FLAGS) $(HARDENED_CXXFLAGS) $(SANITIZER_CFLAGS)
+crypto_libmarscoin_crypto_slhdsa_la_CPPFLAGS = $(AM_CPPFLAGS)
+crypto_libmarscoin_crypto_slhdsa_la_SOURCES = \
+  crypto/slhdsa/cbmc.h \
+  crypto/slhdsa/plat_local.h \
+  crypto/slhdsa/sha2_256.c \
+  crypto/slhdsa/sha2_512.c \
+  crypto/slhdsa/sha2_api.h \
+  crypto/slhdsa/slh_adrs.h \
+  crypto/slhdsa/slh_dsa.c \
+  crypto/slhdsa/slh_dsa.h \
+  crypto/slhdsa/slh_param.h \
+  crypto/slhdsa/slh_sha2.c \
+  crypto/slhdsa/slh_sys.h \
+  crypto/slhdsa/slh_var.h
 #
 
 # consensus #
@@ -651,7 +681,11 @@ libmarscoin_consensus_a_SOURCES = \
   arith_uint256.cpp \
   arith_uint256.h \
   consensus/amount.h \
+  consensus/blockweight.cpp \
+  consensus/blockweight.h \
   consensus/merkle.cpp \
+  crypto/pq_sphincs.cpp \
+  crypto/pq_sphincs.h \
   consensus/merkle.h \
   consensus/params.h \
   consensus/tx_check.cpp \
@@ -702,8 +736,10 @@ libmarscoin_common_a_SOURCES = \
   common/signmessage.cpp \
   common/system.cpp \
   common/url.cpp \
-  crypto/pq_sphincs.cpp \
+  crypto/pq_hd.cpp \
+  crypto/pq_sphincs_random.cpp \
   compressor.cpp \
+  consensus/rescue.cpp \
   core_read.cpp \
   core_write.cpp \
   deploymentinfo.cpp \
@@ -734,6 +770,52 @@ libmarscoin_common_a_SOURCES = \
   script/signingprovider.cpp \
   script/solver.cpp \
   $(BITCOIN_CORE_H)
+
+if ENABLE_RANDOMX_VENDOR
+libmarscoin_common_a_SOURCES += \
+  crypto/randomx_vendor/src/aes_hash.cpp \
+  crypto/randomx_vendor/src/allocator.cpp \
+  crypto/randomx_vendor/src/argon2_core.c \
+  crypto/randomx_vendor/src/argon2_ref.c \
+  crypto/randomx_vendor/src/argon2_ssse3.c \
+  crypto/randomx_vendor/src/argon2_avx2.c \
+  crypto/randomx_vendor/src/blake2/blake2b.c \
+  crypto/randomx_vendor/src/blake2_generator.cpp \
+  crypto/randomx_vendor/src/bytecode_machine.cpp \
+  crypto/randomx_vendor/src/cpu.cpp \
+  crypto/randomx_vendor/src/dataset.cpp \
+  crypto/randomx_vendor/src/instruction.cpp \
+  crypto/randomx_vendor/src/instructions_portable.cpp \
+  crypto/randomx_vendor/src/randomx.cpp \
+  crypto/randomx_vendor/src/reciprocal.c \
+  crypto/randomx_vendor/src/soft_aes.cpp \
+  crypto/randomx_vendor/src/superscalar.cpp \
+  crypto/randomx_vendor/src/virtual_machine.cpp \
+  crypto/randomx_vendor/src/virtual_memory.c \
+  crypto/randomx_vendor/src/vm_compiled.cpp \
+  crypto/randomx_vendor/src/vm_compiled_light.cpp \
+  crypto/randomx_vendor/src/vm_interpreted.cpp \
+  crypto/randomx_vendor/src/vm_interpreted_light.cpp
+
+if RANDOMX_ARCH_X86_64
+libmarscoin_common_a_SOURCES += \
+  crypto/randomx_vendor/src/assembly_generator_x86.cpp \
+  crypto/randomx_vendor/src/jit_compiler_x86.cpp \
+  crypto/randomx_vendor/src/jit_compiler_x86_static.S
+endif
+
+if RANDOMX_ARCH_AARCH64
+libmarscoin_common_a_SOURCES += \
+  crypto/randomx_vendor/src/jit_compiler_a64.cpp \
+  crypto/randomx_vendor/src/jit_compiler_a64_static.S
+endif
+
+libmarscoin_common_a_SOURCES += \
+  randomx_wrapper.cpp \
+  randomx_wrapper.h \
+  randomx_scaffold.cpp \
+  randomx_scaffold.h
+endif
 #
 
 # util #
@@ -945,11 +1027,14 @@ libmarscoinkernel_la_SOURCES = \
   chain.cpp \
   clientversion.cpp \
   coins.cpp \
+  consensus/blockweight.cpp \
   compressor.cpp \
   consensus/merkle.cpp \
+  consensus/rescue.cpp \
   consensus/tx_check.cpp \
   consensus/tx_verify.cpp \
   core_read.cpp \
+  crypto/pq_sphincs.cpp \
   dbwrapper.cpp \
   deploymentinfo.cpp \
   deploymentstatus.cpp \
@@ -963,9 +1048,11 @@ libmarscoinkernel_la_SOURCES = \
   kernel/cs_main.cpp \
   kernel/disconnected_transactions.cpp \
   kernel/mempool_removal_reason.cpp \
+  key.cpp \
   logging.cpp \
   node/blockstorage.cpp \
   node/chainstate.cpp \
+  node/rescue_db.cpp \
   node/utxo_snapshot.cpp \
   policy/feerate.cpp \
   policy/packages.cpp \
@@ -1047,6 +1134,7 @@ CLEANFILES += zmq/*.gcda zmq/*.gcno
 CLEANFILES += obj/build.h
 
 EXTRA_DIST = $(CTAES_DIST)
+EXTRA_DIST += crypto/slhdsa/LICENSE crypto/slhdsa/README.md
 
 
 config/bitcoin-config.h: config/stamp-h1

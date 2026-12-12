@@ -11,6 +11,7 @@
 #include <interfaces/chain.h>
 #include <key_io.h>
 #include <merkleblock.h>
+#include <outputtype.h>
 #include <rpc/util.h>
 #include <script/descriptor.h>
 #include <script/script.h>
@@ -284,8 +285,8 @@ RPCHelpMan importaddress()
             if (fP2SH) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Cannot use the p2sh flag with an address - use a script instead");
             }
-            if (OutputTypeFromDestination(dest) == OutputType::BECH32M) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m addresses cannot be imported into legacy wallets");
+            if (const auto ot = OutputTypeFromDestination(dest); ot == OutputType::BECH32M || ot == OutputType::BECH32_PQ) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq addresses cannot be imported into legacy wallets");
             }
 
             pwallet->MarkDirty();
@@ -910,6 +911,7 @@ static std::string RecurseImportData(const CScript& script, ImportData& import_d
     case TxoutType::NONSTANDARD:
     case TxoutType::WITNESS_UNKNOWN:
     case TxoutType::WITNESS_V1_TAPROOT:
+    case TxoutType::WITNESS_V2_PQ:
     case TxoutType::ANCHOR:
         return "unrecognized script";
     } // no default case, so the compiler can warn about missing cases
@@ -947,8 +949,8 @@ static UniValue ProcessImportLegacy(ImportData& import_data, std::map<CKeyID, CP
         if (!IsValidDestination(dest)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address \"" + output + "\"");
         }
-        if (OutputTypeFromDestination(dest) == OutputType::BECH32M) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m addresses cannot be imported into legacy wallets");
+        if (const auto ot = OutputTypeFromDestination(dest); ot == OutputType::BECH32M || ot == OutputType::BECH32_PQ) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq addresses cannot be imported into legacy wallets");
         }
         script = GetScriptForDestination(dest);
     } else {
@@ -1066,8 +1068,8 @@ static UniValue ProcessImportDescriptor(ImportData& import_data, std::map<CKeyID
     if (!parsed_desc) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, error);
     }
-    if (parsed_desc->GetOutputType() == OutputType::BECH32M) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m descriptors cannot be imported into legacy wallets");
+    if (const auto ot = parsed_desc->GetOutputType(); ot == OutputType::BECH32M || ot == OutputType::BECH32_PQ) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m/bech32-pq descriptors cannot be imported into legacy wallets");
     }
 
     have_solving_data = parsed_desc->IsSolvable();
@@ -1504,8 +1506,15 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         }
 
         // If the wallet disabled private keys, abort if private keys exist
-        if (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && !keys.keys.empty()) {
+        if (wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && (!keys.keys.empty() || !keys.pq_nodes.empty())) {
             throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import private keys to a wallet with private keys disabled");
+        }
+
+        // A wpq() descriptor derives nothing without its PQ HD node, which has no public form.
+        // Do not reject addr(mars1z...) watch-only descriptors, which also have BECH32_PQ output type.
+        const bool is_wpq{parsed_desc->ToString().rfind("wpq(", 0) == 0};
+        if (is_wpq && keys.pq_nodes.empty()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import a wpq() descriptor without its mpqprv node. Track P2WPQH addresses with addr() descriptors instead");
         }
 
         // Need to ExpandPrivate to check if private keys are available for all pubkeys
@@ -1527,9 +1536,11 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             }
         }
 
+        if (is_wpq) have_all_privkeys = true;
+
         // If private keys are enabled, check some things.
         if (!wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
-           if (keys.keys.empty()) {
+           if (keys.keys.empty() && keys.pq_nodes.empty()) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import descriptor without private keys to a wallet with private keys enabled");
            }
            if (!have_all_privkeys) {

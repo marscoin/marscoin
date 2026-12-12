@@ -21,13 +21,18 @@ JSON_TEST_FILES = \
   test/data/blockfilters.json \
   test/data/key_io_valid.json \
   test/data/key_io_invalid.json \
+  test/data/p2wpqh_sighash_vectors.json \
+  test/data/pq_hd_vectors.json \
+  test/data/pq_rescue_vectors.json \
   test/data/script_tests.json \
   test/data/sighash.json \
+  test/data/slh_dsa_sha2_128s_acvp.json \
   test/data/tx_invalid.json \
   test/data/tx_valid.json
 
 RAW_TEST_FILES = \
-  test/data/asmap.raw
+  test/data/asmap.raw \
+  test/data/mainnet_dgw2_119850_126000.raw
 
 GENERATED_TEST_FILES = $(JSON_TEST_FILES:.json=.json.h) $(RAW_TEST_FILES:.raw=.raw.h)
 
@@ -129,6 +134,10 @@ BITCOIN_TESTS =\
   test/policyestimator_tests.cpp \
   test/pool_tests.cpp \
   test/pow_tests.cpp \
+  test/pq_descriptor_tests.cpp \
+  test/pq_hd_tests.cpp \
+  test/pq_rescue_tests.cpp \
+  test/pq_sighash_tests.cpp \
   test/prevector_tests.cpp \
   test/raii_event_tests.cpp \
   test/random_tests.cpp \
@@ -365,6 +374,8 @@ test_fuzz_fuzz_SOURCES = \
  test/fuzz/policy_estimator_io.cpp \
  test/fuzz/poolresource.cpp \
  test/fuzz/pow.cpp \
+ test/fuzz/pq_rescue.cpp \
+ test/fuzz/pq_witness.cpp \
  test/fuzz/prevector.cpp \
  test/fuzz/primitives_transaction.cpp \
  test/fuzz/process_message.cpp \

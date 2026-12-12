@@ -379,6 +379,22 @@ public:
     //! Return true if an assumed-valid chain is in use.
     virtual bool hasAssumedValidChain() = 0;
 
+    //! Status of an Emergency Rescue AID in the node's RescueDB at next_height.
+    enum class RescueAidStatus {
+        NONE,
+        UNEXPIRED_AUTHENTIC,
+        CONSUMED,
+    };
+
+    //! Check whether an Emergency Rescue AID is already consumed or has an
+    //! unexpired authentic commitment in RescueDB at next_height.
+    virtual RescueAidStatus getRescueAidStatus(
+        const uint256& aid,
+        const std::function<bool(const uint256& sdp, const uint256& root)>& is_authentic) = 0;
+
+    //! Return true iff the exact MRC v1 (aid, sdp, root) commitment triple is already indexed.
+    virtual bool hasRescueCommitmentTriple(const uint256& aid, const uint256& sdp, const uint256& root) = 0;
+
     //! Get internal node context. Useful for testing, but not
     //! accessible across processes.
     virtual node::NodeContext* context() { return nullptr; }

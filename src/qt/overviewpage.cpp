@@ -19,7 +19,11 @@
 #include <QAbstractItemDelegate>
 #include <QApplication>
 #include <QDateTime>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QPainter>
+#include <QPushButton>
 #include <QStatusTipEvent>
 
 #include <algorithm>
@@ -162,6 +166,30 @@ OverviewPage::OverviewPage(const PlatformStyle *platformStyle, QWidget *parent) 
     showOutOfSyncWarning(true);
     connect(ui->labelWalletStatus, &QPushButton::clicked, this, &OverviewPage::outOfSyncWarningClicked);
     connect(ui->labelTransactionsStatus, &QPushButton::clicked, this, &OverviewPage::outOfSyncWarningClicked);
+
+    // Non-intrusive post-quantum migration banner (WO-017 / MQ-24b), shown only when
+    // P2WPQH is active and this wallet still holds unmigrated legacy outputs.
+    m_pq_banner = new QFrame(this);
+    m_pq_banner->setFrameShape(QFrame::StyledPanel);
+    m_pq_banner->setVisible(false);
+    auto* pq_layout = new QHBoxLayout(m_pq_banner);
+    pq_layout->setContentsMargins(10, 6, 10, 6);
+    pq_layout->setSpacing(8);
+    m_pq_banner_label = new QLabel(m_pq_banner);
+    m_pq_banner_label->setWordWrap(true);
+    m_pq_banner_button = new QPushButton(tr("Migrate to Quantum-Safe…"), m_pq_banner);
+    auto* pq_dismiss = new QPushButton(tr("Dismiss"), m_pq_banner);
+    pq_dismiss->setFlat(true);
+    pq_layout->addWidget(m_pq_banner_label, 1);
+    pq_layout->addWidget(m_pq_banner_button);
+    pq_layout->addWidget(pq_dismiss);
+    ui->topLayout->insertWidget(1, m_pq_banner);
+
+    connect(m_pq_banner_button, &QPushButton::clicked, this, &OverviewPage::quantumMigrationRequested);
+    connect(pq_dismiss, &QPushButton::clicked, this, [this]() {
+        m_pq_banner_dismissed = true;
+        m_pq_banner->setVisible(false);
+    });
 }
 
 void OverviewPage::handleTransactionClicked(const QModelIndex &index)
@@ -226,6 +254,62 @@ void OverviewPage::setBalance(const interfaces::WalletBalances& balances)
     ui->labelImmature->setVisible(showImmature || showWatchOnlyImmature);
     ui->labelImmatureText->setVisible(showImmature || showWatchOnlyImmature);
     ui->labelWatchImmature->setVisible(!walletModel->wallet().privateKeysDisabled() && showWatchOnlyImmature); // show watch-only immature balance
+    updateQuantumMigrationBanner();
+}
+
+void OverviewPage::updateQuantumMigrationBanner()
+{
+    if (!m_pq_banner || !walletModel || !walletModel->getOptionsModel() || m_pq_banner_dismissed) {
+        if (m_pq_banner) m_pq_banner->setVisible(false);
+        return;
+    }
+
+    interfaces::QuantumMigrationStatus st;
+    if (!walletModel->wallet().tryGetQuantumMigrationStatus(st)) {
+        return;
+    }
+    if (!st.migration_enabled || st.private_keys_disabled || st.remaining_legacy_balance <= 0) {
+        m_pq_banner->setVisible(false);
+        return;
+    }
+
+    const BitcoinUnit unit = walletModel->getOptionsModel()->getDisplayUnit();
+    const auto fmt = [unit, this](CAmount amt) {
+        return BitcoinUnits::formatWithPrivacy(unit, amt, BitcoinUnits::SeparatorStyle::ALWAYS, m_privacy);
+    };
+
+    if (!st.is_descriptor_wallet) {
+        m_pq_banner->setStyleSheet(QStringLiteral(
+            "QFrame { background-color: #FDEBD0; border: 1px solid #D68910; border-radius: 4px; }"
+            "QLabel { color: #1A1A1A; background: transparent; border: none; }"));
+        m_pq_banner_label->setText(
+            tr("<b>Quantum-safe upgrade available:</b> %1 in legacy outputs. "
+               "Upgrade this legacy wallet via <b>File → Migrate Wallet</b> first, then sweep to P2WPQH (mars1z…).")
+                .arg(fmt(st.remaining_legacy_balance)));
+        m_pq_banner_button->setText(tr("Migration Details…"));
+    } else if (st.legacy_exposed_balance > 0) {
+        m_pq_banner->setStyleSheet(QStringLiteral(
+            "QFrame { background-color: #FDEBD0; border: 1px solid #D68910; border-radius: 4px; }"
+            "QLabel { color: #1A1A1A; background: transparent; border: none; }"));
+        const QString extra = st.legacy_hashed_balance > 0
+            ? tr(" (+ %1 hashed)").arg(fmt(st.legacy_hashed_balance))
+            : QString{};
+        m_pq_banner_label->setText(
+            tr("<b>Quantum migration recommended:</b> %1 in exposed legacy outputs%2. "
+               "Sweep to quantum-safe P2WPQH addresses.")
+                .arg(fmt(st.legacy_exposed_balance), extra));
+        m_pq_banner_button->setText(tr("Migrate to Quantum-Safe…"));
+    } else {
+        m_pq_banner->setStyleSheet(QStringLiteral(
+            "QFrame { background-color: #EAF2F8; border: 1px solid #5499C7; border-radius: 4px; }"
+            "QLabel { color: #1A1A1A; background: transparent; border: none; }"));
+        m_pq_banner_label->setText(
+            tr("<b>Quantum-safe addresses active:</b> %1 remains in legacy hashed outputs. "
+               "Sweep when convenient to protect against future quantum threats.")
+                .arg(fmt(st.legacy_hashed_balance)));
+        m_pq_banner_button->setText(tr("Migrate to Quantum-Safe…"));
+    }
+    m_pq_banner->setVisible(true);
 }
 
 // show/hide watch-only labels

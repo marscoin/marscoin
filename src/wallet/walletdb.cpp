@@ -8,10 +8,12 @@
 #include <wallet/walletdb.h>
 
 #include <common/system.h>
+#include <crypto/pq_sphincs.h>
 #include <key_io.h>
 #include <protocol.h>
 #include <script/script.h>
 #include <serialize.h>
+#include <support/cleanse.h>
 #include <sync.h>
 #include <util/bip32.h>
 #include <util/check.h>
@@ -53,6 +55,8 @@ const std::string NAME{"name"};
 const std::string OLD_KEY{"wkey"};
 const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string POOL{"pool"};
+const std::string PQKEY{"pqkey"};
+const std::string CRYPTED_PQKEY{"cpqkey"};
 const std::string PURPOSE{"purpose"};
 const std::string SETTINGS{"settings"};
 const std::string TX{"tx"};
@@ -62,6 +66,9 @@ const std::string WALLETDESCRIPTORCACHE{"walletdescriptorcache"};
 const std::string WALLETDESCRIPTORLHCACHE{"walletdescriptorlhcache"};
 const std::string WALLETDESCRIPTORCKEY{"walletdescriptorckey"};
 const std::string WALLETDESCRIPTORKEY{"walletdescriptorkey"};
+const std::string WALLETDESCRIPTORPQCACHE{"walletdescriptorpqcache"};
+const std::string WALLETDESCRIPTORPQNODE{"walletdescriptorpqnode"};
+const std::string WALLETDESCRIPTORCPQNODE{"walletdescriptorcpqnode"};
 const std::string WATCHMETA{"watchmeta"};
 const std::string WATCHS{"watchs"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
@@ -298,6 +305,156 @@ bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const Descri
     for (const auto& lh_xpub_pair : cache.GetCachedLastHardenedExtPubKeys()) {
         if (!WriteDescriptorLastHardenedCache(lh_xpub_pair.second, desc_id, lh_xpub_pair.first)) {
             return false;
+        }
+    }
+    for (const auto& [der_index, pubkey] : cache.GetCachedPQPubKeys()) {
+        if (!WriteDescriptorPQPubKeyCache(desc_id, der_index, pubkey)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool WalletBatch::WriteDescriptorPQPubKeyCache(const uint256& desc_id, uint32_t der_index, const std::vector<unsigned char>& pubkey)
+{
+    return WriteIC(std::make_pair(std::make_pair(DBKeys::WALLETDESCRIPTORPQCACHE, desc_id), der_index), pubkey);
+}
+
+bool WalletBatch::WriteDescriptorPQNode(const uint256& desc_id, const uint256& node_id, const pq::hd::Node& node)
+{
+    // The identifier in the key doubles as a checksum of the node at load.
+    return WriteIC(std::make_pair(DBKeys::WALLETDESCRIPTORPQNODE, std::make_pair(desc_id, node_id)), std::make_pair(node.key, node.chaincode), false);
+}
+
+bool WalletBatch::WriteCryptedDescriptorPQNode(const uint256& desc_id, const uint256& node_id, const std::vector<unsigned char>& secret)
+{
+    if (!WriteIC(std::make_pair(DBKeys::WALLETDESCRIPTORCPQNODE, std::make_pair(desc_id, node_id)), secret, false)) {
+        return false;
+    }
+    EraseIC(std::make_pair(DBKeys::WALLETDESCRIPTORPQNODE, std::make_pair(desc_id, node_id)));
+    return true;
+}
+
+bool WalletBatch::WritePQKey(const uint256& program, uint8_t param_set_id,
+                            const std::vector<unsigned char>& pubkey,
+                            const std::vector<unsigned char>& privkey)
+{
+    std::vector<unsigned char> value;
+    value.push_back(param_set_id);
+    value.insert(value.end(), pubkey.begin(), pubkey.end());
+    value.insert(value.end(), privkey.begin(), privkey.end());
+    const bool ok = WriteIC(std::make_pair(DBKeys::PQKEY, program), value);
+    memory_cleanse(value.data(), value.size());
+    return ok;
+}
+
+bool WalletBatch::ReadPQKey(const uint256& program, uint8_t& param_set_id,
+                           std::vector<unsigned char>& pubkey,
+                           std::vector<unsigned char>& privkey)
+{
+    std::vector<unsigned char> raw_value;
+    if (!m_batch->Read(std::make_pair(DBKeys::PQKEY, program), raw_value)) {
+        return false;
+    }
+    if (raw_value.size() < 2) return false;
+    param_set_id = raw_value[0];
+    const auto* info = pq::sphincs::GetParamSetInfo(param_set_id);
+    if (info == nullptr) {
+        memory_cleanse(raw_value.data(), raw_value.size());
+        return false;
+    }
+    // Expected: 1 + public_key_size + secret_key_size
+    const size_t pk_end = 1 + info->public_key_size;
+    const size_t sk_end = pk_end + info->secret_key_size;
+    if (raw_value.size() != sk_end) {
+        memory_cleanse(raw_value.data(), raw_value.size());
+        return false;
+    }
+    pubkey.assign(raw_value.begin() + 1, raw_value.begin() + pk_end);
+    privkey.assign(raw_value.begin() + pk_end, raw_value.end());
+    memory_cleanse(raw_value.data(), raw_value.size());
+    return true;
+}
+
+bool WalletBatch::ErasePQKey(const uint256& program)
+{
+    return EraseIC(std::make_pair(DBKeys::PQKEY, program));
+}
+
+bool WalletBatch::WriteCryptedPQKey(const uint256& program, uint8_t param_set_id,
+                                   const std::vector<unsigned char>& pubkey,
+                                   const std::vector<unsigned char>& crypted_secret)
+{
+    std::vector<unsigned char> value;
+    value.push_back(param_set_id);
+    value.insert(value.end(), pubkey.begin(), pubkey.end());
+    value.insert(value.end(), crypted_secret.begin(), crypted_secret.end());
+    return WriteIC(std::make_pair(DBKeys::CRYPTED_PQKEY, program), value);
+}
+
+bool WalletBatch::ReadCryptedPQKey(const uint256& program, uint8_t& param_set_id,
+                                  std::vector<unsigned char>& pubkey,
+                                  std::vector<unsigned char>& crypted_secret)
+{
+    std::vector<unsigned char> raw_value;
+    if (!m_batch->Read(std::make_pair(DBKeys::CRYPTED_PQKEY, program), raw_value)) {
+        return false;
+    }
+    if (raw_value.empty()) return false;
+    param_set_id = raw_value[0];
+    const auto* info = pq::sphincs::GetParamSetInfo(param_set_id);
+    if (info == nullptr) return false;
+    // Layout: param_set_id (1) || pubkey (public_key_size) || crypted secret (remaining bytes)
+    const size_t pk_end = 1 + info->public_key_size;
+    if (raw_value.size() <= pk_end) return false;
+    pubkey.assign(raw_value.begin() + 1, raw_value.begin() + pk_end);
+    crypted_secret.assign(raw_value.begin() + pk_end, raw_value.end());
+    return true;
+}
+
+bool WalletBatch::HasPQKey(const uint256& program)
+{
+    return m_batch->Exists(std::make_pair(DBKeys::CRYPTED_PQKEY, program)) ||
+           m_batch->Exists(std::make_pair(DBKeys::PQKEY, program));
+}
+
+bool WalletBatch::ListPlaintextPQKeyPrograms(std::vector<uint256>& programs)
+{
+    DataStream prefix;
+    prefix << DBKeys::PQKEY;
+    std::unique_ptr<DatabaseCursor> cursor = m_batch->GetNewPrefixCursor(prefix);
+    if (!cursor) return false;
+    while (true) {
+        DataStream key, value;
+        const DatabaseCursor::Status status = cursor->Next(key, value);
+        if (status == DatabaseCursor::Status::DONE) break;
+        if (status == DatabaseCursor::Status::FAIL) return false;
+        std::string type;
+        uint256 program;
+        key >> type >> program;
+        if (type != DBKeys::PQKEY) continue;
+        programs.push_back(program);
+    }
+    return true;
+}
+
+bool WalletBatch::ListAllPQKeyPrograms(std::vector<uint256>& programs)
+{
+    for (const std::string& key_type : {DBKeys::PQKEY, DBKeys::CRYPTED_PQKEY}) {
+        DataStream prefix;
+        prefix << key_type;
+        std::unique_ptr<DatabaseCursor> cursor = m_batch->GetNewPrefixCursor(prefix);
+        if (!cursor) return false;
+        while (true) {
+            DataStream key, value;
+            const DatabaseCursor::Status status = cursor->Next(key, value);
+            if (status == DatabaseCursor::Status::DONE) break;
+            if (status == DatabaseCursor::Status::FAIL) return false;
+            std::string type;
+            uint256 program;
+            key >> type >> program;
+            if (type != key_type) continue;
+            programs.push_back(program);
         }
     }
     return true;
@@ -880,6 +1037,22 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
         });
         result = std::max(result, lh_cache_res.m_result);
 
+        // Get the PQ public key cache of a wpq() descriptor
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORPQCACHE, id);
+        LoadResult pq_cache_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORPQCACHE, prefix,
+            [&id, &cache] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint32_t der_index;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> der_index;
+            std::vector<unsigned char> pubkey;
+            value >> pubkey;
+            cache.CachePQPubKey(der_index, pubkey);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, pq_cache_res.m_result);
+
         // Set the cache for this descriptor
         auto spk_man = (DescriptorScriptPubKeyMan*)pwallet->GetScriptPubKeyMan(id);
         assert(spk_man);
@@ -951,6 +1124,41 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
         });
         result = std::max(result, ckey_res.m_result);
         num_ckeys = ckey_res.m_records;
+
+        // Get the PQ HD node of a wpq() descriptor
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORPQNODE, id);
+        LoadResult pq_node_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORPQNODE, prefix,
+            [&id, &spk_man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint256 node_id;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> node_id;
+            pq::hd::Node node;
+            value >> node.key >> node.chaincode;
+            if (pq::hd::NodeId(node) != node_id) {
+                err = "Error reading wallet database: descriptor PQ HD node corrupt";
+                return DBErrors::CORRUPT;
+            }
+            spk_man->LoadPQNode(node_id, node);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, pq_node_res.m_result);
+
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORCPQNODE, id);
+        LoadResult cpq_node_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORCPQNODE, prefix,
+            [&id, &spk_man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint256 node_id;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> node_id;
+            std::vector<unsigned char> secret;
+            value >> secret;
+            spk_man->LoadCryptedPQNode(node_id, secret);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, cpq_node_res.m_result);
 
         return result;
     });
@@ -1193,6 +1401,18 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         // may reference the unknown descriptor's ID which can result in a misleading corruption error
         // when in reality the wallet is simply too new.
         if (result == DBErrors::UNKNOWN_DESCRIPTOR) return result;
+
+        // Load standalone pre-HD pqkey/cpqkey program hashes into RAM once (WO-019 / MQ-23)
+        // so CWallet::IsMine() performs zero database reads.
+        std::vector<uint256> pq_programs;
+        if (ListAllPQKeyPrograms(pq_programs)) {
+            for (const uint256& prog : pq_programs) {
+                pwallet->CachePQKeyProgram(prog);
+            }
+        } else {
+            pwallet->WalletLogPrintf("Error scanning standalone post-quantum key records\n");
+            result = std::max(DBErrors::CORRUPT, result);
+        }
 
         // Load address book
         result = std::max(LoadAddressBookRecords(pwallet, *m_batch), result);
