@@ -481,7 +481,7 @@ nothing.
 
 | Parameter | Mainnet | Marsqnet | Notes |
 |---|---|---|---|
-| `nRescueHeight` (`H_r`) | With PQ activation (MQ-34) | With PQ activation | Commitments indexed from here |
+| `nRescueHeight` (`H_r`) | `3,642,000` (~2027-01-11 UTC, with `H_pq`) | `1` (with `H_pq`) | Commitments indexed from here |
 | `nBreakGlassHeight` (`H_bg`) | 0; set only by an emergency release | Set by the dry-run release | Buried height |
 | `L` (lead time) | 1,440 blocks (about 2 days) | 100 | Trades speed against the risk of a split |
 | `D` (reveal delay) | 720 blocks (about 24.6 h) | 20 | Exceeds any plausible reorg |

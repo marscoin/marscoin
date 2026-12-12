@@ -229,9 +229,10 @@ Independent pure-Python reference vector generators (checked against
     (secp256k1 public generator `G = 0279be66…f81798`, counting seed bytes
     `000102…1f`, and its deterministic BIP32 test child).
   None of these are real credentials; `gitleaks` passes cleanly on CI.
-- **Mainnet activation height currently `0`:** `nPQWitnessActivationHeight`,
-  `nRescueHeight`, and `BIP34Height` remain unscheduled on mainnet until
-  `WO-027` (after `WO-025` 7-day `marsqnet v2` soak and this audit close).
+- **Mainnet Stage 1 activation locked at `3,642,000` (~2027-01-11 00:37 UTC):**
+  `nPQWitnessActivationHeight = nRescueHeight = BIP34Height = 3,642,000`
+  (verified against mainnet tip `3,620,956` in `doc/bip30-bip34-scan-2026-12.md`;
+  `nBreakGlassHeight = 0` and `nABWLActivationHeight = 0` remain dormant).
 
 ---
 

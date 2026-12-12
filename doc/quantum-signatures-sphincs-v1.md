@@ -2,8 +2,8 @@
 
 **Status:** Implemented for native `P2WPQH` (witness version 2, `OP_2 <32B>`)
 outputs in `v29.0`. Active from height `1` on `testnet`, `signet`, `regtest`,
-and `marsqnet`. Inactive on mainnet (`nPQWitnessActivationHeight = 0`) until a
-buried activation height is scheduled for the `v29.0.0` release.
+and `marsqnet`. Scheduled on mainnet at buried height **`3,642,000`**
+(~2027-01-11 00:37 UTC, `v29.0.0`).
 
 *(This document supersedes the earlier non-activating "SPHINCS+ Signature
 Scaffold v1" draft.)*

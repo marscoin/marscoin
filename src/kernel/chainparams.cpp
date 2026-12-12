@@ -125,8 +125,8 @@ public:
         consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000000002f03094770f3d455"};  //block 3100000
         consensus.defaultAssumeValid = uint256{"633d6ddcddb33dfd8392a3650e04c2c3e353be575fe923615476ad603055e147"}; //block 3100000
 
-        consensus.nABWLActivationHeight = 0; // Not activated on mainnet yet
-        consensus.nPQWitnessActivationHeight = 0; // Not activated on mainnet yet
+        consensus.nABWLActivationHeight = 0; // Not activated on mainnet yet (Stage 2 hard fork)
+        consensus.nPQWitnessActivationHeight = 3642000; // Stage 1 soft fork (~2027-01-11 00:37 UTC, WO-027)
         consensus.nRescueHeight = consensus.nPQWitnessActivationHeight; // H_r ships with H_pq (D-07)
         consensus.nBreakGlassHeight = 0; // ALWAYS 0 in normal releases (D-07 / MQ-38)
         if (consensus.nPQWitnessActivationHeight > 0) {

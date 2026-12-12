@@ -82,16 +82,15 @@ BOOST_AUTO_TEST_CASE(subsidy_limit_test)
 
 BOOST_AUTO_TEST_CASE(bip30_bip34_and_signet_params)
 {
-    // Mainnet binds BIP34Height to nPQWitnessActivationHeight (INT_MAX while unset = 0)
+    // Mainnet binds BIP34Height and nRescueHeight to nPQWitnessActivationHeight (3,642,000)
     // so historical non-BIP34 blocks (0 and 940,187..946,528) validate during IBD.
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto& mcp = main_params->GetConsensus();
-    if (mcp.nPQWitnessActivationHeight == 0) {
-        BOOST_CHECK_EQUAL(mcp.BIP34Height, std::numeric_limits<int>::max());
-    } else {
-        BOOST_CHECK_EQUAL(mcp.BIP34Height, mcp.nPQWitnessActivationHeight);
-    }
+    BOOST_CHECK_EQUAL(mcp.nPQWitnessActivationHeight, 3642000);
+    BOOST_CHECK_EQUAL(mcp.nRescueHeight, 3642000);
+    BOOST_CHECK_EQUAL(mcp.BIP34Height, 3642000);
     BOOST_CHECK_EQUAL(mcp.nBreakGlassHeight, 0);
+    BOOST_CHECK_EQUAL(mcp.nABWLActivationHeight, 0);
 
     for (const ChainType ct : {ChainType::TESTNET, ChainType::SIGNET, ChainType::REGTEST}) {
         const auto p = CreateChainParams(*m_node.args, ct);
@@ -571,9 +570,14 @@ BOOST_AUTO_TEST_CASE(pq_witness_activation)
     params.nPQWitnessActivationHeight = 0;
     BOOST_CHECK(!params.IsPQWitnessActive(10'000'000));
 
-    // Mainnet does not enforce witness v2; regtest does from height 1
+    // Mainnet activates P2WPQH, rescue indexing, and BIP34 at height 3,642,000; regtest from height 1
     const ArgsManager no_args;
-    BOOST_CHECK(!CreateChainParams(no_args, ChainType::MAIN)->GetConsensus().IsPQWitnessActive(10'000'000));
+    const auto mainnet{CreateChainParams(no_args, ChainType::MAIN)};
+    BOOST_CHECK(!mainnet->GetConsensus().IsPQWitnessActive(3'641'999));
+    BOOST_CHECK(mainnet->GetConsensus().IsPQWitnessActive(3'642'000));
+    BOOST_CHECK(!mainnet->GetConsensus().IsRescueActive(3'641'999));
+    BOOST_CHECK(mainnet->GetConsensus().IsRescueActive(3'642'000));
+    BOOST_CHECK(!mainnet->GetConsensus().IsBreakGlassActive(10'000'000));
     const auto regtest{CreateChainParams(no_args, ChainType::REGTEST)};
     BOOST_CHECK(!regtest->GetConsensus().IsPQWitnessActive(0));
     BOOST_CHECK(regtest->GetConsensus().IsPQWitnessActive(1));

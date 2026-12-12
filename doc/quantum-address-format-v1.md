@@ -3,8 +3,7 @@
 **Status:** Implemented in `v29.0` (`src/key_io.cpp`, `src/addresstype.h`,
 `src/outputtype.h`, `src/script/solver.cpp`, `src/script/interpreter.cpp`).
 Active on `testnet`, `signet`, `regtest`, and `marsqnet` from height `1`.
-Inactive on mainnet (`nPQWitnessActivationHeight = 0`) until scheduled for
-`v29.0.0`.
+Scheduled on mainnet at buried height **`3,642,000`** (~2027-01-11 00:37 UTC, `v29.0.0`).
 
 > **Retired Draft Prefix (`<hrp>1pq…`):** An early non-consensus scaffold
 > reserved `<bech32_hrp>1pq…` and rejected matching strings in
@@ -48,7 +47,7 @@ addresses with a **32-byte witness program**.
 
 | Network | `bech32_hrp` | `P2WPQH` Prefix | `nPQWitnessActivationHeight` |
 | --- | :---: | :---: | --- |
-| Mainnet (`main`) | `mars` | `mars1z…` | `0` *(inactive until `v29.0.0` schedule)* |
+| Mainnet (`main`) | `mars` | `mars1z…` | `3,642,000` *(~2027-01-11 UTC, Stage 1 soft fork)* |
 | Testnet (`test`) | `tmars` | `tmars1z…` | `1` |
 | Testnet4 (`testnet4`) | `tb` | `tb1z…` | `0` *(default)* |
 | Signet (`signet`) | `tb` | `tb1z…` | `1` |
