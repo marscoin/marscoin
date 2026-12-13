@@ -1,90 +1,105 @@
-Bitcoin Core
-=============
+Marscoin Core (`29.x`) Documentation
+====================================
 
 Setup
 ---------------------
-Bitcoin Core is the original Bitcoin client and it builds the backbone of the network. It downloads and, by default, stores the entire history of Bitcoin transactions, which requires a few hundred gigabytes of disk space. Depending on the speed of your computer and network connection, the synchronization process can take anywhere from a few hours to a day or more.
+Marscoin Core is the reference full-node client for the Marscoin network. By default it downloads and validates the complete history of Marscoin blocks and transactions from the January 1, 2014 genesis block (a few gigabytes of disk space; initial sync normally finishes in under an hour on modern hardware).
 
-To download Bitcoin Core, visit [bitcoincore.org](https://bitcoincore.org/en/download/).
+Download release binaries from [GitHub Releases](https://github.com/marscoin/marscoin/releases) or visit [marscoin.org](https://marscoin.org/wallets).
 
 Running
 ---------------------
-The following are some helpful notes on how to run Bitcoin Core on your native platform.
+The following are quick notes on running Marscoin Core on each platform.
 
-### Unix
+### Unix / Linux
 
-Unpack the files into a directory and run:
+Unpack the release archive into a directory and run:
 
-- `bin/bitcoin-qt` (GUI) or
-- `bin/bitcoind` (headless)
+- `bin/marscoin-qt` (desktop GUI) or
+- `bin/marscoind` (headless daemon, controlled with `bin/marscoin-cli`)
 
 ### Windows
 
-Unpack the files into a directory, and then run bitcoin-qt.exe.
+Unpack the release archive into a directory and run `marscoin-qt.exe` (or `marscoind.exe` for headless nodes).
 
 ### macOS
 
-Drag Bitcoin Core to your applications folder, and then run Bitcoin Core.
+Drag `Marscoin-Qt` into your Applications folder and open it, or run `marscoind` from the terminal.
 
 ### Need Help?
 
-* See the documentation at the [Bitcoin Wiki](https://en.bitcoin.it/wiki/Main_Page)
-for help and more information.
-* Ask for help on [Bitcoin StackExchange](https://bitcoin.stackexchange.com).
-* Ask for help on #bitcoin on Libera Chat. If you don't have an IRC client, you can use [web.libera.chat](https://web.libera.chat/#bitcoin).
-* Ask for help on the [BitcoinTalk](https://bitcointalk.org/) forums, in the [Technical Support board](https://bitcointalk.org/index.php?board=4.0).
+- Website and guides: [marscoin.org](https://marscoin.org)
+- Deep-dive articles: [Martian Republic Academy](https://martianrepublic.org/academy)
+- Block explorer & chain health: [explore.marscoin.org](https://explore.marscoin.org)
+- Community Discord: [discord.gg/vYg28HyMar](https://discord.gg/vYg28HyMar)
+- Issues and bug reports: [github.com/marscoin/marscoin/issues](https://github.com/marscoin/marscoin/issues)
+
+Post-Quantum Upgrade (`v29.0`) Specifications & Audits
+---------------------
+Stage 1 activates on mainnet at block **`3,642,000`** (~January 11, 2027 UTC) as a backward-compatible soft fork.
+
+- [Post-Quantum Address Format v1 (`P2WPQH`, `mars1z…`)](quantum-address-format-v1.md)
+- [NIST FIPS 205 Signatures (`SLH-DSA-SHA2-128s`)](quantum-signatures-sphincs-v1.md)
+- [P2WPQH Sighash & Witness Validation v1](quantum-p2wpqh-sighash-v1.md)
+- [Hash-Only PQ HD Key Derivation (`wpq()`, SLIP-44 `107'`)](quantum-pq-key-derivation-v1.md)
+- [Emergency Rescue Protocol (`MRC v1` / `MRR v1`)](quantum-emergency-rescue-v1.md)
+- [Emergency Rescue Break-Glass Runbook](quantum-break-glass-runbook.md)
+- [Wallet Migration Tooling (`getquantummigrationstatus`, `migratetopq`)](quantum-migration-wallet-tooling-v1.md)
+- [December 2026 Mainnet Public-Key Exposure Census](quantum-exposure-census-2026-12.md)
+- [Full-Chain BIP30 / BIP34 Historical Audit](bip30-bip34-scan-2026-12.md)
+- [Pure-Integer DarkGravityWave v2 Determinism Verification](quantum-dgw2-determinism-2026-12.md)
+- [`v29.0` Stage 1 Security Audit & Remediation Log](quantum-v29-ai-audit-2026-12.md)
+- [`v29.0` Benchmarks](quantum-benchmarks-2026.md)
+- [`OP_RETURN` Registry](op-return-registry.md)
+
+### `marsqnet` Post-Quantum Test Network & Stage 2 Research
+- [`marsqnet` Operator Onboarding](marsqnet-onboarding.md)
+- [`marsqnet` Quickstart](wiki-marsqnet-quickstart.md)
+- [`marsqnet` Soak Checklist](marsqnet-soak-checklist.md)
+- [RandomX Consensus Profile v1 (`marsqnet`)](randomx-consensus-profile-v1.md)
+- [RandomX Key Binding](quantum-randomx-key-binding-v1.md)
+- [Dual-PoW Research Option (Stage 2)](randomx-dual-pow-option-v1.md)
 
 Building
 ---------------------
-The following are developer notes on how to build Bitcoin Core on your native platform. They are not complete guides, but include notes on the necessary libraries, compile flags, etc.
+Developer build notes by platform (see the [root README](/README.md) for quick-start Linux and `depends` build commands):
 
 - [Dependencies](dependencies.md)
+- [Unix / Linux Build Notes](build-unix.md)
 - [macOS Build Notes](build-osx.md)
-- [Unix Build Notes](build-unix.md)
 - [Windows Build Notes](build-windows.md)
 - [FreeBSD Build Notes](build-freebsd.md)
 - [OpenBSD Build Notes](build-openbsd.md)
 - [NetBSD Build Notes](build-netbsd.md)
 
-Development
+Development & Operations
 ---------------------
-The Bitcoin repo's [root README](/README.md) contains relevant information on the development process and automated testing.
+The repository [root README](/README.md) covers mainnet parameters, `v29.0` highlights, and running the test suites.
 
 - [Developer Notes](developer-notes.md)
-- [Productivity Notes](productivity.md)
-- [Release Process](release-process.md)
-- [Source Code Documentation (External Link)](https://doxygen.bitcoincore.org/)
-- [Translation Process](translation_process.md)
-- [Translation Strings Policy](translation_strings_policy.md)
 - [JSON-RPC Interface](JSON-RPC-interface.md)
 - [Unauthenticated REST Interface](REST-interface.md)
-- [BIPS](bips.md)
-- [Dnsseed Policy](dnsseed-policy.md)
-- [Benchmarking](benchmarking.md)
-- [Internal Design Docs](design/)
-
-### Resources
-* Discuss on the [BitcoinTalk](https://bitcointalk.org/) forums, in the [Development & Technical Discussion board](https://bitcointalk.org/index.php?board=6.0).
-* Discuss project-specific development on #bitcoin-core-dev on Libera Chat. If you don't have an IRC client, you can use [web.libera.chat](https://web.libera.chat/#bitcoin-core-dev).
-
-### Miscellaneous
-- [Assets Attribution](assets-attribution.md)
-- [bitcoin.conf Configuration File](bitcoin-conf.md)
-- [CJDNS Support](cjdns.md)
-- [Files](files.md)
-- [Fuzz-testing](fuzzing.md)
-- [I2P Support](i2p.md)
-- [Init Scripts (systemd/upstart/openrc)](init.md)
+- [Output Descriptors (`wpq()`, etc.)](descriptors.md)
+- [PSBT Support (`MARSPQ` Fields)](psbt.md)
 - [Managing Wallets](managing-wallets.md)
 - [Multisig Tutorial](multisig-tutorial.md)
 - [Offline Signing Tutorial](offline-signing-tutorial.md)
-- [P2P bad ports definition and list](p2p-bad-ports.md)
-- [PSBT support](psbt.md)
+- [Configuration File (`marscoin.conf`)](bitcoin-conf.md)
+- [Data Directory Files](files.md)
+- [Init Scripts (systemd / upstart / openrc)](init.md)
+- [Release Process](release-process.md)
+- [Fuzz Testing](fuzzing.md)
+- [Benchmarking](benchmarking.md)
+- [Transaction Relay Policy](policy/README.md)
+- [Tor Support](tor.md)
+- [I2P Support](i2p.md)
+- [CJDNS Support](cjdns.md)
 - [Reduce Memory](reduce-memory.md)
 - [Reduce Traffic](reduce-traffic.md)
-- [Tor Support](tor.md)
-- [Transaction Relay Policy](policy/README.md)
-- [ZMQ](zmq.md)
+- [ZMQ Notifications](zmq.md)
+- [DNS Seed Policy](dnsseed-policy.md)
+- [Assets Attribution](assets-attribution.md)
+- [Internal Design Docs](design/)
 
 License
 ---------------------

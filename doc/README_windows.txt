@@ -1,23 +1,24 @@
-Bitcoin Core
+Marscoin Core
 =============
 
 Intro
 -----
-Bitcoin is a free open source peer-to-peer electronic cash system that is
-completely decentralized, without the need for a central server or trusted
-parties.  Users hold the crypto keys to their own money and transact directly
-with each other, with the help of a P2P network to check for double-spending.
+Marscoin is a free, open-source peer-to-peer proof-of-work blockchain operating
+since January 1, 2014 without a central server or trusted intermediary. Users
+hold their own cryptographic keys and transact directly over the peer-to-peer
+network.
 
 
 Setup
 -----
-Unpack the files into a directory and run bitcoin-qt.exe.
+Unpack the release files into a directory and run marscoin-qt.exe (or
+marscoind.exe for a headless node).
 
-Bitcoin Core is the original Bitcoin client and it builds the backbone of the network.
-However, it downloads and stores the entire history of Bitcoin transactions;
-depending on the speed of your computer and network connection, the synchronization
-process can take anywhere from a few hours to a day or more.
+Marscoin Core is the reference full-node client for the Marscoin network. By
+default it downloads and verifies the full Marscoin blockchain; depending on
+your hardware and internet connection, initial sync typically completes in
+under an hour.
 
-See the bitcoin wiki at:
-  https://en.bitcoin.it/wiki/Main_Page
-for more help and information.
+For documentation, downloads, and support, visit:
+  https://marscoin.org
+  https://github.com/marscoin/marscoin/tree/29.x/doc
