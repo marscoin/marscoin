@@ -124,6 +124,7 @@ python3 test/functional/test_runner.py
 
 | Document | Topic |
 | --- | --- |
+| [doc/exchange-integration-v29.md](doc/exchange-integration-v29.md) | **Exchange & Custody Integration Manual (`v29.0` upgrade, `mars1z…`, sweep limits & QA script)** |
 | [doc/quantum-address-format-v1.md](doc/quantum-address-format-v1.md) | `P2WPQH` witness v2 (`mars1z…`) address encoding and policy |
 | [doc/quantum-signatures-sphincs-v1.md](doc/quantum-signatures-sphincs-v1.md) | NIST FIPS 205 `SLH-DSA-SHA2-128s` vendored backend and parameter registry |
 | [doc/quantum-p2wpqh-sighash-v1.md](doc/quantum-p2wpqh-sighash-v1.md) | `SignatureHashPQ` digest rules and witness stack validation |

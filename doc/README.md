@@ -38,6 +38,7 @@ Post-Quantum Upgrade (`v29.0`) Specifications & Audits
 ---------------------
 Stage 1 activates on mainnet at block **`3,642,000`** (~January 11, 2027 UTC) as a backward-compatible soft fork.
 
+- **[Exchange & Custody Integration Manual (`v29.0`)](exchange-integration-v29.md)**
 - [Post-Quantum Address Format v1 (`P2WPQH`, `mars1z…`)](quantum-address-format-v1.md)
 - [NIST FIPS 205 Signatures (`SLH-DSA-SHA2-128s`)](quantum-signatures-sphincs-v1.md)
 - [P2WPQH Sighash & Witness Validation v1](quantum-p2wpqh-sighash-v1.md)
