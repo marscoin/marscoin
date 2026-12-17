@@ -14,7 +14,6 @@ Marscoin Core `v29.0` activates native post-quantum addresses (**`mars1z…`**, 
 
 | Operational Question | Answer |
 | --- | --- |
-| **Is a trading halt or deposit/withdrawal pause required?** | **No.** `v29.0` is a pure soft fork. Existing `M…`, `3…`, and `mars1q…` flows keep operating without interruption before and after block `3,642,000`. |
 | **Must we upgrade `marscoind` before block `3,642,000`?** | **Yes (strongly recommended).** Upgrading ensures full validation of `P2WPQH` spends, avoids accepting invalid unupgraded tips, and builds the `rescue/` index automatically from height `3,642,000`. |
 | **Do existing `M…` / `mars1q…` deposit addresses still work?** | **Yes.** There is no sunset, cutoff, or balance freeze in `v29.0`. |
 | **Must we support `mars1z…` on day one?** | **No.** You may enable `mars1z…` withdrawals first and `mars1z…` deposits/sweeps later on your own schedule — **never before block `3,642,006`**. |
@@ -131,7 +130,7 @@ Supporting withdrawals to user-supplied `mars1z…` addresses is low-risk and re
 | **Encoding** | BIP-350 **Bech32m** (checksum constant `0x2bc830a3`); legacy BIP-173 Bech32 checksums are **invalid** for witness `v >= 1` |
 | **HRP / Prefix** | Mainnet `mars1z…` (exact length: **62 characters**, lowercase canonical; reject mixed case) |
 | **Witness Version** | `2` (`OP_2` = `0x52`) |
-| **Witness Program** | Strictly **32 bytes** (`SHA256(param_set_id || pubkey)`) |
+| **Witness Program** | Strictly **32 bytes** (`SHA256(param_set_id \|\| pubkey)`) |
 | **`scriptPubKey` (hex)** | `5220` + 64 hex chars (`34` bytes total) |
 | **P2SH Wrapping** | **Forbidden / non-standard.** Never wrap `OP_2 <32B>` in P2SH. |
 | **Taproot Note** | Do not reject `mars1pq…` strings by naive prefix matching; `mars1p…` is Bech32m witness v1. Always decode witness version + program length properly. |
