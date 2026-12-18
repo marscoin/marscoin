@@ -2,7 +2,7 @@
 
 **Target Audience:** Exchange wallet engineers, custody teams, and node operators upgrading from Marscoin Core `v28.x` to `v29.0`.
 **Release Branch:** [`marscoin/marscoin` (`29.x`)](https://github.com/marscoin/marscoin/tree/29.x)
-**Current Pre-Release Tag (Staging/QA):** [`v29.0.0-rc1`](https://github.com/marscoin/marscoin/releases/tag/v29.0.0-rc1) *(final `v29.0.0` tagged after the 7-day `marsqnet` soak)*
+**Release Tag:** [`v29.0.0`](https://github.com/marscoin/marscoin/releases/tag/v29.0.0) *(Stage 1 production release)*
 **Mainnet Activation Height:** Block **`3,642,000`** *(projected **January 11, 2027 ~00:37 UTC** at 123 s target block spacing)*
 **Upgrade Type:** Backward-compatible **soft fork** (Stage 1)
 
@@ -58,8 +58,8 @@ sudo apt-get install -y \
   build-essential libtool autotools-dev automake pkg-config python3 \
   libevent-dev libboost-dev libsqlite3-dev libssl-dev git
 
-# Clone 29.x (or checkout the final v29.0.0 release tag once cut)
-git clone --branch 29.x https://github.com/marscoin/marscoin.git
+# Clone and checkout the v29.0.0 release tag
+git clone --branch v29.0.0 https://github.com/marscoin/marscoin.git
 cd marscoin
 
 # Optional: verify vendored SLH-DSA sources match pinned upstream SHA-256 digests
