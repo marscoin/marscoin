@@ -21,9 +21,6 @@ jobs:
           - os: ubuntu-24.04
             target: linux-x86_64
             gui: "no"
-          - os: macos-15-intel
-            target: macos-x86_64
-            gui: "yes"
           - os: macos-15
             target: macos-arm64
             gui: "yes"
@@ -66,10 +63,10 @@ jobs:
             PKG_CONFIG_PATH="$(brew --prefix qt@5)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
             CPPFLAGS="-I$(brew --prefix openssl@3)/include -I$(brew --prefix qt@5)/include" \
             LDFLAGS="-L$(brew --prefix openssl@3)/lib -L$(brew --prefix qt@5)/lib" \
-            ./configure --with-gui=${{ matrix.gui }} --disable-tests --disable-bench
+            ./configure --with-gui=${{ matrix.gui }} --without-bdb --with-sqlite=yes --disable-tests --disable-bench
           else
             ./autogen.sh
-            ./configure --with-gui=${{ matrix.gui }} --disable-tests --disable-bench
+            ./configure --with-gui=${{ matrix.gui }} --without-bdb --with-sqlite=yes --disable-tests --disable-bench
           fi
 
       - name: Build
@@ -98,6 +95,8 @@ jobs:
           if [ "${{ matrix.gui }}" = "yes" ]; then
             cp src/qt/marscoin-qt dist/bin/
           fi
+          ./dist/bin/marscoind --version
+          ./dist/bin/marscoin-cli --version
           tar -czf "marscoin-${SAFE_REF_NAME}-${{ matrix.target }}.tar.gz" -C dist bin
 
       - name: Upload build artifact
@@ -118,58 +117,59 @@ jobs:
       - name: Set up MSYS2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             base-devel
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-autotools
-            mingw-w64-x86_64-libevent
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-miniupnpc
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-qt5-base
-            mingw-w64-x86_64-qt5-tools
-            mingw-w64-x86_64-qrencode
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-autotools
+            mingw-w64-ucrt-x86_64-libevent
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-sqlite
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-qt5-base
+            mingw-w64-ucrt-x86_64-qt5-tools
+            mingw-w64-ucrt-x86_64-qrencode
 
       - name: Configure and build
         shell: msys2 {0}
         run: |
-          export PATH="/mingw64/qt5/bin:/mingw64/lib/qt5/bin:/mingw64/bin:$PATH"
-          export PKG_CONFIG_PATH="/mingw64/lib/pkgconfig:/mingw64/share/pkgconfig"
-          export CPPFLAGS="-I/mingw64/include"
-          export LDFLAGS="-L/mingw64/lib -L/mingw64/qt5/lib -L/mingw64/lib/qt5/lib"
+          export PATH="/ucrt64/qt5/bin:/ucrt64/lib/qt5/bin:/ucrt64/bin:$PATH"
+          export PKG_CONFIG_PATH="/ucrt64/lib/pkgconfig:/ucrt64/share/pkgconfig"
+          export CPPFLAGS="-I/ucrt64/include"
+          export LDFLAGS="-L/ucrt64/lib -L/ucrt64/qt5/lib -L/ucrt64/lib/qt5/lib"
           MOC_BIN="$(command -v moc-qt5 || command -v moc || true)"
-          if [ -z "$MOC_BIN" ] && [ -x /mingw64/qt5/bin/moc.exe ]; then
-            MOC_BIN="/mingw64/qt5/bin/moc.exe"
+          if [ -z "$MOC_BIN" ] && [ -x /ucrt64/qt5/bin/moc.exe ]; then
+            MOC_BIN="/ucrt64/qt5/bin/moc.exe"
           fi
-          if [ -z "$MOC_BIN" ] && [ -x /mingw64/lib/qt5/bin/moc.exe ]; then
-            MOC_BIN="/mingw64/lib/qt5/bin/moc.exe"
+          if [ -z "$MOC_BIN" ] && [ -x /ucrt64/lib/qt5/bin/moc.exe ]; then
+            MOC_BIN="/ucrt64/lib/qt5/bin/moc.exe"
           fi
           UIC_BIN="$(command -v uic-qt5 || command -v uic5 || command -v uic || true)"
-          if [ -z "$UIC_BIN" ] && [ -x /mingw64/qt5/bin/uic.exe ]; then
-            UIC_BIN="/mingw64/qt5/bin/uic.exe"
+          if [ -z "$UIC_BIN" ] && [ -x /ucrt64/qt5/bin/uic.exe ]; then
+            UIC_BIN="/ucrt64/qt5/bin/uic.exe"
           fi
-          if [ -z "$UIC_BIN" ] && [ -x /mingw64/lib/qt5/bin/uic.exe ]; then
-            UIC_BIN="/mingw64/lib/qt5/bin/uic.exe"
+          if [ -z "$UIC_BIN" ] && [ -x /ucrt64/lib/qt5/bin/uic.exe ]; then
+            UIC_BIN="/ucrt64/lib/qt5/bin/uic.exe"
           fi
           RCC_BIN="$(command -v rcc-qt5 || command -v rcc5 || command -v rcc || true)"
-          if [ -z "$RCC_BIN" ] && [ -x /mingw64/qt5/bin/rcc.exe ]; then
-            RCC_BIN="/mingw64/qt5/bin/rcc.exe"
+          if [ -z "$RCC_BIN" ] && [ -x /ucrt64/qt5/bin/rcc.exe ]; then
+            RCC_BIN="/ucrt64/qt5/bin/rcc.exe"
           fi
-          if [ -z "$RCC_BIN" ] && [ -x /mingw64/lib/qt5/bin/rcc.exe ]; then
-            RCC_BIN="/mingw64/lib/qt5/bin/rcc.exe"
+          if [ -z "$RCC_BIN" ] && [ -x /ucrt64/lib/qt5/bin/rcc.exe ]; then
+            RCC_BIN="/ucrt64/lib/qt5/bin/rcc.exe"
           fi
-          if [ -z "$RCC_BIN" ] && [ -x /mingw64/bin/rcc.exe ]; then
-            RCC_BIN="/mingw64/bin/rcc.exe"
+          if [ -z "$RCC_BIN" ] && [ -x /ucrt64/bin/rcc.exe ]; then
+            RCC_BIN="/ucrt64/bin/rcc.exe"
           fi
           LRELEASE_BIN="$(command -v lrelease-qt5 || command -v lrelease || true)"
-          if [ -z "$LRELEASE_BIN" ] && [ -x /mingw64/bin/lrelease.exe ]; then
-            LRELEASE_BIN="/mingw64/bin/lrelease.exe"
+          if [ -z "$LRELEASE_BIN" ] && [ -x /ucrt64/bin/lrelease.exe ]; then
+            LRELEASE_BIN="/ucrt64/bin/lrelease.exe"
           fi
           ./autogen.sh
-          LIBS="-lcrypt32" MOC="$MOC_BIN" UIC="$UIC_BIN" RCC="$RCC_BIN" LRELEASE="$LRELEASE_BIN" ./configure --with-gui=yes --disable-tests --disable-bench --disable-static
+          LIBS="-lcrypt32" MOC="$MOC_BIN" UIC="$UIC_BIN" RCC="$RCC_BIN" LRELEASE="$LRELEASE_BIN" ./configure --with-gui=yes --without-bdb --with-sqlite=yes --disable-tests --disable-bench --disable-static
           make LIBTOOL_APP_LDFLAGS= -j"$(nproc)" src/marscoind.exe
           make LIBTOOL_APP_LDFLAGS= -j"$(nproc)" src/marscoin-cli.exe
           make LIBTOOL_APP_LDFLAGS= -j"$(nproc)" src/marscoin-tx.exe
@@ -180,7 +180,7 @@ jobs:
         shell: msys2 {0}
         run: |
           SAFE_REF_NAME="${GITHUB_REF_NAME//\//-}"
-          export PATH="/mingw64/qt5/bin:/mingw64/lib/qt5/bin:/mingw64/bin:$PATH"
+          export PATH="/ucrt64/qt5/bin:/ucrt64/lib/qt5/bin:/ucrt64/bin:$PATH"
           mkdir -p dist/bin
           # With --disable-static, src/*.exe are libtool wrapper stubs; the real
           # executables are in .libs/.
@@ -198,14 +198,14 @@ jobs:
           # The GUI cannot start without the Windows platform plugin.
           if [ ! -f dist/bin/platforms/qwindows.dll ]; then
             mkdir -p dist/bin/platforms
-            cp /mingw64/share/qt5/plugins/platforms/qwindows.dll dist/bin/platforms/ 2>/dev/null || cp /mingw64/lib/qt5/plugins/platforms/qwindows.dll dist/bin/platforms/
+            cp /ucrt64/share/qt5/plugins/platforms/qwindows.dll dist/bin/platforms/ 2>/dev/null || cp /ucrt64/lib/qt5/plugins/platforms/qwindows.dll dist/bin/platforms/
           fi
           test -f dist/bin/platforms/qwindows.dll || { echo "error: Qt platform plugin missing"; exit 1; }
-          # MinGW runtime and dependency DLLs of every packaged executable, DLL and
+          # MinGW UCRT64 runtime and dependency DLLs of every packaged executable, DLL and
           # Qt plugin, repeated to pick up indirect dependencies.
           for pass in 1 2 3; do
             find dist/bin -type f \( -name '*.exe' -o -name '*.dll' \) | while read -r f; do
-              ldd "$f" | awk '$3 ~ /^\/mingw64\/bin\// {print $3}'
+              ldd "$f" | awk '$3 ~ /^\/ucrt64\/bin\// {print $3}'
             done | sort -u | while read -r dll; do cp -n "$dll" dist/bin/; done
           done
           # Drop debug symbols from the executables we built.
@@ -214,6 +214,9 @@ jobs:
           if grep -l "temporary wrapper script" dist/bin/*.exe; then
             echo "error: libtool wrapper executables were packaged"; exit 1
           fi
+          # Smoke-test standalone executables without /ucrt64/bin on PATH.
+          PATH="/c/Windows/System32:/usr/bin:/bin" ./dist/bin/marscoind.exe --version
+          PATH="/c/Windows/System32:/usr/bin:/bin" ./dist/bin/marscoin-cli.exe --version
           ls -la dist/bin
           tar -czf "marscoin-${SAFE_REF_NAME}-windows-x86_64.tar.gz" -C dist bin
 
@@ -238,7 +241,10 @@ jobs:
 
       - name: Generate SHA256SUMS
         run: |
-          find release-assets -name "*.tar.gz" -type f -print0 | xargs -0 sha256sum > SHA256SUMS
+          mkdir -p flat
+          find release-assets -name "*.tar.gz" -type f -exec cp {} flat/ \;
+          (cd flat && sha256sum marscoin-*.tar.gz) > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload checksums artifact
         uses: actions/upload-artifact@v4
