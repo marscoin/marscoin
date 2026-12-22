@@ -248,7 +248,7 @@ jobs:
       - name: Run PQ, Rescue, Validation & PoW unit suites
         run: |
           ./src/test/test_marscoin --run_test='crypto_tests/pq_*'
-          ./src/test/test_marscoin --run_test=script_tests,pq_sighash_tests,pq_rescue_tests,pq_hd_tests,pq_descriptor_tests,validation_tests,pow_tests,walletload_tests,transaction_tests
+          ./src/test/test_marscoin --run_test=script_tests,pq_sighash_tests,pq_rescue_tests,pq_hd_tests,pq_descriptor_tests,freeze_tests,validation_tests,pow_tests,walletload_tests,transaction_tests
 
       - name: Run v29.0 functional test gate
         run: |
@@ -256,6 +256,7 @@ jobs:
             feature_pq_consensus.py \
             feature_pq_rescue.py \
             feature_pq_migration.py \
+            feature_freeze.py \
             wallet_pq_psbt.py \
             wallet_pq_hd.py \
             wallet_pq_safety.py \

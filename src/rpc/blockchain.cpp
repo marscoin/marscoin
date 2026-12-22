@@ -24,6 +24,7 @@
 #include <index/blockfilterindex.h>
 #include <index/coinstatsindex.h>
 #include <kernel/coinstats.h>
+#include <kernel/freeze_list.h>
 #include <logging/timer.h>
 #include <net.h>
 #include <net_processing.h>
@@ -1478,6 +1479,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_CLTV);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_CSV);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_SEGWIT);
+    SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_FREEZE);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TAPROOT);
 
@@ -1497,6 +1499,79 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     return softforks;
 }
 } // anon namespace
+
+static RPCHelpMan getfreezeinfo()
+{
+    return RPCHelpMan{"getfreezeinfo",
+        "Returns the state of the freeze soft fork (doc/freeze.md): the height from which the listed outpoints\n"
+        "cannot be spent, and the list itself. The list is fixed in this release.\n",
+        {
+            {"verbose", RPCArg::Type::BOOL, RPCArg::Default{false}, "Also list each outpoint and whether it is still unspent"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::NUM, "height", "the block height from which spending a listed outpoint is invalid"},
+                {RPCResult::Type::BOOL, "active", "whether the next block must follow the freeze"},
+                {RPCResult::Type::NUM, "outpoints", "the number of listed outpoints"},
+                {RPCResult::Type::STR_HEX, "sha256", "SHA256 of the list in its published form: one \"txid:n\" line per outpoint, sorted, each ending in a newline"},
+                {RPCResult::Type::NUM, "unspent", /*optional=*/true, "how many listed outpoints are unspent (verbose only)"},
+                {RPCResult::Type::STR_AMOUNT, "unspent_amount", /*optional=*/true, "their total value in " + CURRENCY_UNIT + " (verbose only)"},
+                {RPCResult::Type::ARR, "list", /*optional=*/true, "the listed outpoints (verbose only)", {
+                    {RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::STR_HEX, "txid", "the transaction id"},
+                        {RPCResult::Type::NUM, "vout", "the output index"},
+                        {RPCResult::Type::BOOL, "unspent", "whether the outpoint is unspent"},
+                        {RPCResult::Type::STR_AMOUNT, "amount", /*optional=*/true, "its value, if unspent"},
+                    }},
+                }},
+            }},
+        RPCExamples{
+            HelpExampleCli("getfreezeinfo", "")
+            + HelpExampleCli("getfreezeinfo", "true")
+            + HelpExampleRpc("getfreezeinfo", "true")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    const Consensus::Params& consensus{chainman.GetConsensus()};
+    const bool verbose{!request.params[0].isNull() && request.params[0].get_bool()};
+
+    LOCK(cs_main);
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    const CBlockIndex* tip{CHECK_NONFATAL(chainstate.m_chain.Tip())};
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("height", consensus.FreezeHeight);
+    result.pushKV("active", tip->nHeight + 1 >= consensus.FreezeHeight);
+    result.pushKV("outpoints", uint64_t(consensus.frozen_outpoints.size()));
+    result.pushKV("sha256", kernel::FreezeListSha256(consensus.frozen_outpoints));
+    if (!verbose) return result;
+
+    CCoinsViewCache& coins{chainstate.CoinsTip()};
+    CAmount total{0};
+    int unspent{0};
+    UniValue list(UniValue::VARR);
+    for (const auto& [hash, n] : consensus.frozen_outpoints) {
+        Coin coin;
+        const bool is_unspent{coins.GetCoin(COutPoint{Txid::FromUint256(hash), n}, coin) && !coin.IsSpent()};
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("txid", hash.GetHex());
+        entry.pushKV("vout", uint64_t{n});
+        entry.pushKV("unspent", is_unspent);
+        if (is_unspent) {
+            entry.pushKV("amount", ValueFromAmount(coin.out.nValue));
+            total += coin.out.nValue;
+            ++unspent;
+        }
+        list.push_back(std::move(entry));
+    }
+    result.pushKV("unspent", unspent);
+    result.pushKV("unspent_amount", ValueFromAmount(total));
+    result.pushKV("list", std::move(list));
+    return result;
+},
+    };
+}
 
 static RPCHelpMan getrescuecommitment()
 {
@@ -3221,6 +3296,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &getchaintips},
         {"blockchain", &getdifficulty},
         {"blockchain", &getdeploymentinfo},
+        {"blockchain", &getfreezeinfo},
         {"blockchain", &getrescuecommitment},
         {"blockchain", &gettxout},
         {"blockchain", &gettxoutsetinfo},

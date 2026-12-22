@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <kernel/chainparams.h>
+#include <kernel/freeze_list.h>
 
 #include <arith_uint256.h>
 #include <chainparamsseeds.h>
@@ -99,6 +100,11 @@ public:
         consensus.BIP66Height = 363725; // 00000000000000000379eaa19dce8c9b722d46ae6a57c2f1a988119488b50931
         consensus.CSVHeight = 419328; // 000000000000000004a1b34462cb8aeebd5799177f7a29cf28f2d1961716b5b5
         consensus.SegwitHeight = 3387000;
+        // The freeze soft fork: from FreezeHeight, the outpoints in
+        // kernel/freeze_list.cpp cannot be spent. Upgraded nodes refuse
+        // them in the mempool at once (policy).
+        consensus.FreezeHeight = 3618000;
+        consensus.frozen_outpoints = kernel::MainnetFrozenOutpoints();
         consensus.MinBIP9WarningHeight = 483840; // segwit activation height + miner confirmation window
         consensus.powLimit = uint256{"00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
         consensus.nPowTargetTimespan = 3.5 * 24 * 60 * 60;
@@ -653,8 +659,12 @@ public:
             case Consensus::BuriedDeployment::DEPLOYMENT_CSV:
                 consensus.CSVHeight = int{height};
                 break;
+            case Consensus::BuriedDeployment::DEPLOYMENT_FREEZE:
+                consensus.FreezeHeight = int{height};
+                break;
             }
         }
+        consensus.frozen_outpoints = opts.frozen_outpoints;
 
         for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
             consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;

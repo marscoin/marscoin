@@ -332,6 +332,7 @@ BASE_SCRIPTS = [
     'wallet_pq_psbt.py --descriptors',
     'feature_dersig.py',
     'feature_cltv.py',
+    'feature_freeze.py',
     'rpc_uptime.py',
     'feature_discover.py',
     'wallet_resendwallettransactions.py --legacy-wallet',

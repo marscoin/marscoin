@@ -11,6 +11,8 @@
 #include <chrono>
 #include <limits>
 #include <map>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace Consensus {
@@ -26,8 +28,9 @@ enum BuriedDeployment : int16_t {
     DEPLOYMENT_DERSIG,
     DEPLOYMENT_CSV,
     DEPLOYMENT_SEGWIT,
+    DEPLOYMENT_FREEZE, // Freeze of the listed stolen and abandoned outpoints (2026)
 };
-constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_SEGWIT; }
+constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_FREEZE; }
 
 enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
@@ -94,6 +97,12 @@ struct Params {
      * Note that segwit v0 script rules are enforced on all blocks except the
      * BIP 16 exception blocks. */
     int SegwitHeight;
+    /** Block height from which a transaction spending an outpoint in
+     * frozen_outpoints is invalid. Never on networks without a freeze. */
+    int FreezeHeight{std::numeric_limits<int>::max()};
+    /** The frozen outpoints as (txid, output index). The list is closed: it is
+     * fixed in the release and nothing adds to it at run time. */
+    std::set<std::pair<uint256, uint32_t>> frozen_outpoints;
     /** Don't warn about unknown BIP 9 activations below this height.
      * This prevents us from warning about the CSV and segwit activations. */
     int MinBIP9WarningHeight;
@@ -164,6 +173,8 @@ struct Params {
             return CSVHeight;
         case DEPLOYMENT_SEGWIT:
             return SegwitHeight;
+        case DEPLOYMENT_FREEZE:
+            return FreezeHeight;
         } // no default case, so the compiler can warn about missing cases
         return std::numeric_limits<int>::max();
     }

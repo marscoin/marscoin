@@ -15,6 +15,7 @@
 #include <consensus/amount.h>
 #include <consensus/blockweight.h>
 #include <consensus/consensus.h>
+#include <consensus/freeze.h>
 #include <consensus/merkle.h>
 #include <consensus/rescue.h>
 #include <consensus/tx_check.h>
@@ -836,8 +837,15 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (tx.IsCoinBase())
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "coinbase");
 
-    // Rather not work on nonstandard transactions (unless -testnet/-regtest)
+    // Spends of frozen outpoints (doc/freeze.md) are refused at once, before
+    // the freeze is enforced in blocks. Not a misbehaviour by the peer: nodes
+    // without the upgrade still relay them.
     const Consensus::Params& rescue_params{m_active_chainstate.m_chainman.GetConsensus()};
+    if (Consensus::SpendsFrozenOutpoint(tx, rescue_params)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "frozen-outpoint");
+    }
+
+    // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     const int next_block_height{m_active_chainstate.m_chain.Height() + 1};
     std::string reason;
     if (m_pool.m_opts.require_standard && !IsStandardTx(
@@ -2950,6 +2958,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             if (!MoneyRange(nFees)) {
                 LogPrintf("ERROR: %s: accumulated fee in the block out of range.\n", __func__);
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-accumulated-fee-outofrange");
+            }
+
+            // The freeze soft fork: from its activation height, the outpoints
+            // on the freeze list cannot be spent (doc/freeze.md). A recent
+            // consensus change: nodes without the upgrade that relay such a
+            // block are not penalised, so upgraded nodes stay connected to them.
+            if (DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_FREEZE) &&
+                Consensus::SpendsFrozenOutpoint(tx, consensus_params)) {
+                LogPrintf("ERROR: %s: %s spends a frozen outpoint\n", __func__, tx.GetHash().ToString());
+                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-txns-frozen-outpoint");
             }
 
             // Check that transaction is BIP68 final

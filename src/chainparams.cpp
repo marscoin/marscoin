@@ -90,6 +90,16 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
         options.rescue_breakglass_lead = l;
     }
 
+    for (const std::string& arg : args.GetArgs("-freezeoutpoint")) {
+        const auto found{arg.find(':')};
+        uint32_t n;
+        const auto txid{found == std::string::npos ? std::nullopt : uint256::FromHex(arg.substr(0, found))};
+        if (!txid || !ParseUInt32(arg.substr(found + 1), &n)) {
+            throw std::runtime_error(strprintf("Invalid format (%s) for -freezeoutpoint=<txid>:<n>.", arg));
+        }
+        options.frozen_outpoints.emplace(*txid, n);
+    }
+
     if (!args.IsArgSet("-vbparams")) return;
 
     for (const std::string& strDeployment : args.GetArgs("-vbparams")) {

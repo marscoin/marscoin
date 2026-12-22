@@ -19,8 +19,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <utility>
 #include <vector>
 
@@ -154,6 +156,7 @@ public:
     struct RegTestOptions {
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         std::unordered_map<Consensus::BuriedDeployment, int> activation_heights{};
+        std::set<std::pair<uint256, uint32_t>> frozen_outpoints{};
         bool fastprune{false};
         //! Override nABWLActivationHeight. 0 disables.
         std::optional<int> abwl_activation_height{};

@@ -2,7 +2,7 @@
 
 **Target Audience:** Exchange wallet engineers, custody teams, and node operators upgrading from Marscoin Core `v28.x` to `v29.0`.
 **Release Branch:** [`marscoin/marscoin` (`29.x`)](https://github.com/marscoin/marscoin/tree/29.x)
-**Release Tag:** [`v29.0.0`](https://github.com/marscoin/marscoin/releases/tag/v29.0.0) *(Stage 1 production release)*
+**Release Tag:** [`v29.0.1`](https://github.com/marscoin/marscoin/releases/tag/v29.0.1) *(Stage 1 production release — includes active `3,618,000` freeze soft fork)*
 **Mainnet Activation Height:** Block **`3,642,000`** *(projected **January 11, 2027 ~00:37 UTC** at 123 s target block spacing)*
 **Upgrade Type:** Backward-compatible **soft fork** (Stage 1)
 
@@ -58,8 +58,8 @@ sudo apt-get install -y \
   build-essential libtool autotools-dev automake pkg-config python3 \
   libevent-dev libboost-dev libsqlite3-dev libssl-dev git
 
-# Clone and checkout the v29.0.0 release tag
-git clone --branch v29.0.0 https://github.com/marscoin/marscoin.git
+# Clone and checkout the v29.0.1 release tag
+git clone --branch v29.0.1 https://github.com/marscoin/marscoin.git
 cd marscoin
 
 # Optional: verify vendored SLH-DSA sources match pinned upstream SHA-256 digests
@@ -89,11 +89,12 @@ make -j"$(nproc)"
 Verify the running binary and locked activation heights immediately after restart:
 
 ```bash
-# 1. Confirm version >= 290000
+# 1. Confirm version >= 290001
 marscoin-cli getnetworkinfo | jq '{version, subversion}'
 
-# 2. Confirm Stage 1 buried deployment heights
-marscoin-cli getdeploymentinfo | jq '.deployments | {bip34, segwit, pqwitness, rescue, breakglass}'
+# 2. Confirm active freeze (3,618,000) and Stage 1 buried deployment heights (3,642,000)
+marscoin-cli getdeploymentinfo | jq '.deployments | {bip34, segwit, freeze, pqwitness, rescue, breakglass}'
+marscoin-cli getfreezeinfo
 ```
 
 Expected output on mainnet prior to block `3,642,000`:
@@ -102,6 +103,7 @@ Expected output on mainnet prior to block `3,642,000`:
 {
   "bip34": { "type": "buried", "active": false, "height": 3642000 },
   "segwit": { "type": "buried", "active": true, "height": 3387000 },
+  "freeze": { "type": "buried", "active": true, "height": 3618000 },
   "pqwitness": { "type": "buried", "active": false, "height": 3642000 },
   "rescue": { "type": "buried", "active": false, "height": 3642000 },
   "breakglass": null

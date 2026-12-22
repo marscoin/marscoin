@@ -192,6 +192,7 @@ BITCOIN_CORE_H = \
   kernel/blockmanager_opts.h \
   kernel/chain.h \
   kernel/chainparams.h \
+  kernel/freeze_list.h \
   kernel/chainstatemanager_opts.h \
   kernel/checks.h \
   kernel/coinstats.h \
@@ -687,6 +688,7 @@ libmarscoin_consensus_a_SOURCES = \
   crypto/pq_sphincs.cpp \
   crypto/pq_sphincs.h \
   consensus/merkle.h \
+  consensus/freeze.h \
   consensus/params.h \
   consensus/tx_check.cpp \
   consensus/validation.h \
@@ -746,6 +748,7 @@ libmarscoin_common_a_SOURCES = \
   external_signer.cpp \
   init/common.cpp \
   kernel/chainparams.cpp \
+  kernel/freeze_list.cpp \
   key.cpp \
   key_io.cpp \
   merkleblock.cpp \
@@ -1043,6 +1046,7 @@ libmarscoinkernel_la_SOURCES = \
   kernel/chain.cpp \
   kernel/checks.cpp \
   kernel/chainparams.cpp \
+  kernel/freeze_list.cpp \
   kernel/coinstats.cpp \
   kernel/context.cpp \
   kernel/cs_main.cpp \
